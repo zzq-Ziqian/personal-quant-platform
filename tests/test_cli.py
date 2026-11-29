@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import polars as pl
@@ -51,6 +52,20 @@ def test_cli_pipeline_end_to_end(
     res_bt = runner.invoke(cli, ["--config", str(cfg_path), "backtest", "--no-print-report"])
     assert res_bt.exit_code == 0, res_bt.output
     assert "Saved backtest artifacts" in res_bt.output
+    bt_dir = next(store.paths.runs_dir.glob("backtest_*"))
+    first = json.loads((bt_dir / "run_manifest.json").read_text())
+    assert "equity_features" not in first["inputs"]
+    assert first["features"]["source"] == "computed_in_memory"
+    assert first["inputs"]["daily_prices"]["rows"] == prices.height
+
+    # Changing a same-mode feature config must change the feature panel used by signal.
+    cfg_dict["features"]["min_price"] = 1_000_000
+    cfg_path.write_text(yaml.safe_dump(cfg_dict), encoding="utf-8")
+    changed = runner.invoke(cli, ["--config", str(cfg_path), "signal", "--no-print-report"])
+    assert changed.exit_code == 0, changed.output
+    manifests = [json.loads(p.read_text()) for p in store.paths.runs_dir.glob("signal_*/run_manifest.json")]
+    assert any(m["features"]["sha256_of_polars_row_hashes_and_schema"] !=
+               first["features"]["sha256_of_polars_row_hashes_and_schema"] for m in manifests)
 
     res_sql = runner.invoke(
         cli,

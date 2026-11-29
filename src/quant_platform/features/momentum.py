@@ -1,4 +1,4 @@
-"""Vectorized Polars point-in-time momentum, risk, and SEC EDGAR fundamental features."""
+"""Vectorized Polars point-in-time momentum, risk, PIT membership, and SEC EDGAR features."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import math
 import polars as pl
 
 from quant_platform.config import FeaturesConfig
+from quant_platform.ingest.membership import KNOWN_TICKER_ALIASES, make_security_id
 from quant_platform.storage import LakehouseStore
 
 SQRT_252 = math.sqrt(252.0)
@@ -31,7 +32,11 @@ def _clipped_zscore_expr(
 ) -> pl.Expr:
     """Cross-sectional z-score per group_cols, computed strictly over eligible non-null rows."""
     raw = -pl.col(col_name) if negate else pl.col(col_name)
-    masked = pl.when(pl.col("is_eligible") & raw.is_not_null() & raw.is_finite()).then(raw).otherwise(None)
+    masked = (
+        pl.when(pl.col("is_eligible") & raw.is_not_null() & raw.is_finite())
+        .then(raw)
+        .otherwise(None)
+    )
     count = masked.count().over(group_cols)
     mean = masked.mean().over(group_cols)
     std = masked.std().over(group_cols)
@@ -61,29 +66,113 @@ def _sector_or_market_zscore_expr(
     return pl.coalesce([sec_z, mkt_z])
 
 
+def _attach_sp500_membership(
+    df: pl.DataFrame,
+    membership_mode: str,
+    pit_membership: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Attach boolean `is_sp500_member` strictly according to `current` or `pit` mode."""
+    if membership_mode == "pit":
+        if pit_membership is None or pit_membership.is_empty():
+            raise ValueError(
+                "FeaturesConfig.membership_mode='pit' requires pit_sp500_membership.parquet. "
+                "Run `pq ingest-membership` first."
+            )
+        cov_start = pit_membership["coverage_start"].min()
+        cov_end = pit_membership["coverage_end"].max()
+
+        # Vectorized interval match: join on security_id then filter effective_start <= date <= effective_end
+        eq_keys = df.filter(pl.col("asset_class") == "equity").select(["date", "security_id"]).unique()
+        intervals = pit_membership.select(["security_id", "effective_start", "effective_end"])
+        matched = (
+            eq_keys.join(intervals, on="security_id", how="inner")
+            .filter(
+                (pl.col("date") >= cov_start)
+                & (pl.col("date") <= cov_end)
+                & (pl.col("date") >= pl.col("effective_start"))
+                & (pl.col("date") <= pl.col("effective_end"))
+            )
+            .select(["date", "security_id"])
+            .unique()
+            .with_columns(pl.lit(True).alias("_pit_member"))
+        )
+        return (
+            df.join(matched, on=["date", "security_id"], how="left")
+            .with_columns(
+                pl.col("_pit_member").fill_null(False).alias("is_sp500_member"),
+                pl.lit("pit").alias("membership_mode"),
+            )
+            .drop("_pit_member")
+        )
+
+    # `current` mode: use is_sp500_current if available (excludes non-S&P 500 custom watchlist!)
+    if "is_sp500_current" in df.columns:
+        return df.with_columns(
+            ((pl.col("asset_class") == "equity") & pl.col("is_sp500_current").fill_null(False)).alias(
+                "is_sp500_member"
+            ),
+            pl.lit("current").alias("membership_mode"),
+        )
+    return df.with_columns(
+        (pl.col("asset_class") == "equity").alias("is_sp500_member"),
+        pl.lit("current").alias("membership_mode"),
+    )
+
+
 def compute_features(
     prices: pl.DataFrame,
     universe: pl.DataFrame,
     cfg: FeaturesConfig,
     pit_fundamentals: pl.DataFrame | None = None,
+    pit_membership: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """Compute strictly backward-looking technical, risk, and PIT fundamental features.
+    """Compute strictly backward-looking technical, risk, PIT membership, and SEC features.
 
-    All rolling windows, lags, and SEC EDGAR as-of joins are strictly causal
-    (date t depends only on prices <= t and SEC filings with available_date <= t).
+    All rolling windows, lags, PIT membership checks, and SEC EDGAR as-of joins are
+    strictly causal (date t depends only on prices <= t, membership active on t, and
+    SEC filings with available_date <= t).
     """
     meta_cols = [
         c
-        for c in ("symbol", "security_name", "gics_sector", "gics_sub_industry", "asset_class")
+        for c in (
+            "security_id",
+            "symbol",
+            "security_name",
+            "gics_sector",
+            "gics_sub_industry",
+            "asset_class",
+            "is_sp500_current",
+            "is_sp500_historical",
+            "is_custom_watchlist",
+        )
         if c in universe.columns
     ]
     meta = universe.select(meta_cols).unique(subset=["symbol"], keep="first")
+    if "security_id" not in meta.columns:
+        meta = meta.with_columns(
+            pl.struct(["asset_class", "symbol"])
+            .map_elements(
+                lambda r: make_security_id(str(r["asset_class"]), str(r["symbol"])),
+                return_dtype=pl.String,
+            )
+            .alias("security_id")
+        )
 
+    price_base = prices.drop("security_id") if "security_id" in prices.columns else prices
     df = (
-        prices.sort(["symbol", "date"])
+        price_base.sort(["symbol", "date"])
         .join(meta, on="symbol", how="inner")
         .sort(["symbol", "date"])
     )
+
+    # A recycled ticker's current Yahoo series cannot identify its predecessor's bars.
+    for alias in KNOWN_TICKER_ALIASES:
+        if alias.reason == "recycled_ticker":
+            df = df.filter(~((pl.col("symbol") == alias.alias_symbol) & (pl.col("date") <= alias.effective_end)))
+
+    # Preserve as-traded price for min_price filter (avoids falsely excluding split-adjusted leaders!)
+    if "as_traded_close_est" not in df.columns:
+        df = df.with_columns(pl.col("close").alias("as_traded_close_est"))
 
     # 1. Per-symbol strictly backward-looking returns, volatility, trend, and liquidity
     df = df.with_columns(
@@ -171,7 +260,6 @@ def compute_features(
             .unique(subset=["symbol", "available_date"], keep="last")
             .sort(["symbol", "available_date"])
         )
-        # Polars join_asof requires sorting by the `on` key globally when using `by`
         df = (
             df.sort(["date", "symbol"])
             .join_asof(
@@ -185,15 +273,16 @@ def compute_features(
             .sort(["symbol", "date"])
         )
 
-        # Ensure all fundamental columns exist (backward-compatible with older Parquet files)
         missing_f = [c for c in FUNDAMENTAL_VALUE_COLS if c not in df.columns]
         if missing_f:
             df = df.with_columns([pl.lit(None, dtype=pl.Float64).alias(c) for c in missing_f])
 
-        # Null out stale filings (> max_fundamental_staleness_days old)
         stale_expr = (
             pl.col("filed_date").is_null()
-            | ((pl.col("date") - pl.col("filed_date")).dt.total_days() > cfg.max_fundamental_staleness_days)
+            | (
+                (pl.col("date") - pl.col("filed_date")).dt.total_days()
+                > cfg.max_fundamental_staleness_days
+            )
         )
         df = df.with_columns(
             [
@@ -210,7 +299,9 @@ def compute_features(
             ]
         )
 
-    # 3. Point-in-time eligibility per date
+    # 3. Attach S&P 500 membership (current or PIT historical) & compute eligibility
+    df = _attach_sp500_membership(df, cfg.membership_mode, pit_membership)
+
     core_ready = (
         (pl.col("history_days") >= cfg.min_history_days)
         & pl.col("mom_12_1").is_not_null()
@@ -218,10 +309,12 @@ def compute_features(
         & (pl.col("vol_126d") > 1e-8)
         & pl.col("risk_adj_mom_12_1").is_not_null()
     )
+    # Require is_sp500_member=True for S&P 500 equity eligibility (excludes custom watchlist from S&P 500 pool!)
     equity_ok = (
         (pl.col("asset_class") == "equity")
+        & pl.col("is_sp500_member")
         & core_ready
-        & (pl.col("close") >= cfg.min_price)
+        & (pl.col("as_traded_close_est") >= cfg.min_price)
         & (pl.col("adv_20d") >= cfg.min_adv_20d)
     )
     etf_ok = pl.col("asset_class").is_in(["index_etf", "sector_etf"]) & core_ready
@@ -260,12 +353,10 @@ def compute_features(
         ).alias("z_delta_op_profitability"),
     )
 
-    # Quality pillar summary (mean of available fundamental z-scores)
     q_cols = ["z_op_profitability", "z_fcf_to_assets", "z_accruals_quality"]
     q_num = sum(pl.col(c).fill_null(0.0) for c in q_cols)
     q_den = sum(pl.col(c).is_not_null().cast(pl.Float64) for c in q_cols)
 
-    # Composite score with dynamic weight re-normalization over available non-null factors
     weight_col_pairs = [
         ("z_risk_adj_mom_12_1", cfg.composite_weights.risk_adj_mom_12_1),
         ("z_mom_12_1", cfg.composite_weights.mom_12_1),
@@ -317,7 +408,11 @@ def compute_features(
         .cast(pl.Int64)
         .alias("sector_rank"),
     ).with_columns(
-        pl.when(pl.col("is_eligible") & pl.col("score_rank").is_not_null() & (pl.col("eligible_count") > 0))
+        pl.when(
+            pl.col("is_eligible")
+            & pl.col("score_rank").is_not_null()
+            & (pl.col("eligible_count") > 0)
+        )
         .then(
             (pl.col("eligible_count") - pl.col("score_rank") + 1).cast(pl.Float64)
             / pl.col("eligible_count").cast(pl.Float64)
@@ -330,7 +425,7 @@ def compute_features(
 
 
 def build_features(cfg: FeaturesConfig, store: LakehouseStore) -> pl.DataFrame:
-    """Load curated Parquet tables (including PIT fundamentals if present) and save features."""
+    """Load curated Parquet tables (including PIT fundamentals & membership) and save features."""
     if not store.daily_prices_path.exists():
         raise FileNotFoundError(
             f"Missing {store.daily_prices_path}. Run `pq ingest` first."
@@ -347,11 +442,17 @@ def build_features(cfg: FeaturesConfig, store: LakehouseStore) -> pl.DataFrame:
         if store.pit_fundamentals_path.exists()
         else None
     )
+    pit_membership = (
+        pl.read_parquet(store.pit_membership_path)
+        if store.pit_membership_path.exists()
+        else None
+    )
     features = compute_features(
         prices=prices,
         universe=universe,
         cfg=cfg,
         pit_fundamentals=pit_fundamentals,
+        pit_membership=pit_membership,
     )
     store.write_parquet_atomic(features, store.features_path)
     return features

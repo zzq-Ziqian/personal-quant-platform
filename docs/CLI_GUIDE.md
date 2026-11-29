@@ -31,7 +31,8 @@ uv run pq --config <CONFIG_PATH> <COMMAND>
 | Config File | What It Represents |
 | :--- | :--- |
 | `configs/default.yaml` *(default)* | **v2 Multi-Factor + Personal Watchlist:** 55% Price/Risk + 45% SEC EDGAR PIT Quality (`OpProf`, `FCF/A`, `Accruals`), max 4 stocks/sector cap, plus your 29-ticker `watchlist` and 7 `positions`. |
-| `configs/v1_momentum.yaml` | **v1 Pure Momentum Baseline:** Price & volatility only (`risk_adj_mom_12_1`, `mom_12_1`, `low_vol_126d`), no sector cap. Keep as an apples-to-apples benchmark. |
+| `configs/v1_momentum.yaml` | **v1 Pure Momentum Baseline (Current Membership):** Price & volatility only (`risk_adj_mom_12_1`, `mom_12_1`, `low_vol_126d`), no sector cap. |
+| `configs/v1_momentum_pit.yaml` | **v1 Pure Momentum (Auditable PIT Historical Membership):** Exact same rules evaluated strictly on `pit_sp500_membership.parquet` (`1996-01-02` to `2026-08-18`). |
 | `configs/v3_ml_ridge.yaml` | **v3 Walk-Forward RidgeCV ML Ranker:** Purged expanding-window L2-regularized linear model over 13 PIT price + SEC EDGAR features. |
 | `configs/v3_ml_hgb.yaml` | **v3 Walk-Forward HistGradientBoosting Ranker:** Purged expanding-window shallow regularized gradient-boosted trees over 13 PIT features. |
 
@@ -127,6 +128,21 @@ Runs all 4 curated data ingestion stages:
 
 ---
 
+### 4b. `pq ingest-membership`
+Downloads and caches the versioned `fja05680/sp500` historical S&P 500 membership seed (`1996-01-02` to `2026-08-18`), records its SHA-256 hash and gap metadata under `data/raw/membership/`, and builds `data/curated/pit_sp500_membership.parquet` + dated `data/curated/ticker_aliases.parquet`.
+
+```bash
+uv run pq ingest-membership
+uv run pq ingest-membership --refresh-days 0
+```
+
+### 4c. `pq data-health`
+Audits `universe`, `security_master`, `pit_sp500_membership`, `daily_prices`, and `pit_fundamentals` (zero-bar symbols, stale tickers, duplicates, non-positive prices, extreme jumps, corporate action counts, and monthly PIT price coverage %) and saves `data_health_report.md` + `data_health.json` under `data/runs/health_<timestamp>/`.
+
+```bash
+uv run pq data-health
+```
+
 ### 5. `pq ingest-fundamentals`
 Standalone SEC EDGAR XBRL CompanyFacts ingestor. Downloads raw `CIK*.json.gz` into `data/raw/sec_edgar/` (cached for 7 days by default), computes exact point-in-time TTM flows (`FY + YTD_curr - YTD_prev`) and YoY growth using only facts filed on or before each `filed_date`, and enforces a 1-day availability lag (`available_date = filed_date + 1d`).
 
@@ -211,7 +227,7 @@ Runs a monthly walk-forward validation (`T+1` execution lag, `10 bps/side` costs
 ---
 
 ### 10. `pq ml-backtest`
-Runs the **purged walk-forward ML cross-sectional ranker** (`RidgeCV` or `HistGradientBoostingRegressor`), enforcing `exec_end <= signal_date` on every monthly fold, reporting full out-of-sample metrics, untouched holdout (`2022+`) metrics, OOS quintiles, and **learned feature weights across all folds**.
+Runs the **purged walk-forward ML cross-sectional ranker** (`RidgeCV` or `HistGradientBoostingRegressor`), enforcing `exec_end <= signal_date` on every monthly fold, reporting full out-of-sample metrics, rolling out-of-sample holdout (`2022+`) metrics, OOS quintiles, and **learned feature weights across all folds**.
 
 - **Usage:**
   ```bash
@@ -225,6 +241,12 @@ Runs the **purged walk-forward ML cross-sectional ranker** (`RidgeCV` or `HistGr
 - **Writes:** `data/runs/ml_<model>_<timestamp>/` (`ml_report.md`, `feature_weights.csv`, `oos_daily_returns.parquet`, `oos_monthly_ic.csv`, `oos_quintiles.csv`, `ml_metrics.json`, `config_snapshot.json`).
 
 ---
+
+Rule, ML, and signal commands recompute features from the selected configuration and curated inputs.
+Their manifests fingerprint the inputs read and the generated feature panel. PIT comparisons use only
+completed monthly holding periods within the seed coverage. The equal-weight historical benchmark holds
+priced members. Historical sector classifications are incomplete, so the platform uses today's sectors
+for current members and a placeholder for former members.
 
 ### 11. `pq compare <CONFIG_1> <CONFIG_2> [...]`
 Evaluates two or more configs (any mix of rules-based and ML configs) side-by-side on the **exact same curated Parquet tables and aligned OOS date window**.
