@@ -157,9 +157,15 @@ def generate_data_health_report(store: LakehouseStore) -> DataHealthReport:
     cov_mean = cov_min = cov_latest = None
 
     if pit_present and not prices.is_empty() and p_min is not None and p_max is not None:
-        overlap_start = max(p_min, pit_cs)
-        overlap_end = min(p_max, pit_ce)
-        if overlap_start <= overlap_end:
+        member_prices = prices.join(pit_mem.select("symbol").unique(), on="symbol", how="semi")
+        member_start = member_prices["date"].min()
+        member_end = member_prices["date"].max()
+        if member_start is not None and member_end is not None:
+            overlap_start = max(member_start, pit_cs)
+            overlap_end = min(member_end, pit_ce)
+        else:
+            overlap_start, overlap_end = p_max, p_min
+        if member_start is not None and overlap_start <= overlap_end:
             all_dates = (
                 prices.filter((pl.col("date") >= overlap_start) & (pl.col("date") <= overlap_end))
                 .select("date")
@@ -282,7 +288,7 @@ def render_data_health_markdown(rep: DataHealthReport) -> str:
             [
                 f"- **Seed Coverage Window:** `{rep.pit_coverage_start}` to `{rep.pit_coverage_end}`",
                 f"- **Seed File SHA-256:** `{rep.pit_source_sha256}`",
-                f"- **Monthly Historical Member Price Coverage (within overlap):** "
+                f"- **Monthly Historical Member Price Coverage (within equity-price history):** "
                 f"mean=`{rep.pit_monthly_price_coverage_mean_pct}%`, "
                 f"min=`{rep.pit_monthly_price_coverage_min_pct}%`, "
                 f"latest=`{rep.pit_monthly_price_coverage_latest_pct}%`",

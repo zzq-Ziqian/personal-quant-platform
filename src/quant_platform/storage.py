@@ -192,6 +192,10 @@ class LakehouseStore:
             "pit_fundamentals": self.pit_fundamentals_path,
             "equity_features": self.features_path,
         }
+        table_map.update(
+            (path.stem, path) for path in self.paths.curated_dir.glob("signal_*.parquet")
+            if path.stem.isidentifier()
+        )
         for view_name, parquet_path in table_map.items():
             if parquet_path.exists():
                 escaped = str(parquet_path).replace("'", "''")

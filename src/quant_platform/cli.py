@@ -10,6 +10,7 @@ import polars as pl
 
 from quant_platform.backtest.engine import run_backtest
 from quant_platform.config import DEFAULT_CONFIG_PATH, load_config
+from quant_platform.event_study import run_signal_studies
 from quant_platform.features.momentum import build_features, compute_features
 from quant_platform.health import (
     generate_data_health_report,
@@ -20,6 +21,7 @@ from quant_platform.ingest.fundamentals import ingest_fundamentals
 from quant_platform.ingest.membership import ingest_pit_membership
 from quant_platform.ingest.prices import PartialRefreshError, ingest_prices
 from quant_platform.ingest.risk_free import ingest_risk_free
+from quant_platform.ingest.signal_sources import TABLES, ingest_signal_sources
 from quant_platform.ingest.universe import build_universe
 from quant_platform.live.scanner import analyze_tickers, run_live_scan, scan_watchlist
 from quant_platform.models.ranker import run_walkforward_ml, score_dates_with_ml
@@ -110,6 +112,36 @@ def data_health_cmd(ctx: click.Context, print_report: bool) -> None:
     if print_report:
         click.echo(render_data_health_markdown(rep))
     click.echo(f"Saved data health report -> {run_dir}")
+
+
+@cli.command("ingest-signal-data")
+@click.option("--source", "sources", type=click.Choice(list(TABLES)), multiple=True)
+@click.option("--start-year", type=click.IntRange(2006, 2099), default=2015, show_default=True)
+@click.option("--alpha-symbol", "alpha_symbols", multiple=True, default=("IBM",))
+@click.option("--refresh", is_flag=True, help="Redownload source files instead of using the cached responses.")
+@click.option("--replace", is_flag=True, help="Explicitly allow replacing a selected table with narrower coverage.")
+@click.pass_context
+def ingest_signal_data_cmd(ctx, sources, start_year, alpha_symbols, refresh, replace):
+    """Download public signal datasets, validate them, and save a quality report."""
+    cfg = ctx.obj["cfg"]
+    run = ingest_signal_sources(
+        ctx.obj["store"], sources or tuple(TABLES), cfg.ingest.edgar_user_agent,
+        start_year, [symbol.upper() for symbol in alpha_symbols], refresh, replace, progress=click.echo,
+    )
+    click.echo(f"Signal data quality report saved to {run / 'report.md'}")
+
+
+@cli.command("signal-study")
+@click.option("--start", type=click.DateTime(formats=["%Y-%m-%d"]), default="2016-01-01", show_default=True)
+@click.option("--holdout-start", type=click.DateTime(formats=["%Y-%m-%d"]), default="2022-01-01", show_default=True)
+@click.pass_context
+def signal_study_cmd(ctx, start, holdout_start):
+    """Evaluate insider clusters and earnings reactions with PIT stock eligibility."""
+    try:
+        run = run_signal_studies(ctx.obj["cfg"], ctx.obj["store"], holdout_start.date(), start.date())
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Signal study report saved to {run / 'report.md'}")
 
 
 @cli.command("ingest-fundamentals")

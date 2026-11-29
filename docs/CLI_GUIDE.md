@@ -312,3 +312,37 @@ Runs ad-hoc **DuckDB SQL** directly against your Parquet lakehouse views (zero-c
 - **`12-1M`**: 12-month total return skipping the most recent month (classic momentum factor).
 - **`CLUSTER BUY` / `INSIDER BUY` / `INSIDER SELL`**: 90-day open-market SEC Form 4 activity (`P` and `S` codes only; ignores grants/vesting). `CLUSTER BUY` = 2+ distinct insiders buying `>= $100k` on the open market.
 - **`Rank IC` & `IC t-stat`** *(backtests)*: Monthly Spearman rank correlation between factor score at month-end `t` and forward return `[t+1 → next rebalance]`. Measures pure cross-sectional predictive power.
+
+### Public signal data and historical event study
+
+```bash
+uv run pq ingest-signal-data
+uv run pq ingest-signal-data --source form4 --start-year 2015
+uv run pq ingest-signal-data --source alpha --alpha-symbol MSFT
+uv run pq signal-study --start 2016-01-01 --holdout-start 2022-01-01
+uv run pq query "SELECT * FROM signal_cboe_volatility LIMIT 5"
+```
+
+The ingest command saves content-addressed downloads in `data/raw/signal_sources`,
+validated research tables as `signal_*.parquet`, and per-source counts, failure
+reasons, and raw hashes in `data/runs/signal_data_dq_*`. Form 4 defaults to 2015
+through the latest complete quarter. Alpha Vantage uses its IBM demo unless
+`ALPHAVANTAGE_API_KEY` is set in the environment. Review the DQ report before
+using the samples. A partial refresh that would discard existing keys is rejected
+unless the selected tables are explicitly replaced with `--replace`. Sources can
+publish successfully yet still be marked
+research-only because of publication-time or vintage limitations.
+
+The event study uses historical S&P 500 eligibility, dated ticker mappings,
+verified issuer CIK matches, and exact tradable daily prices. Former members
+without corroborating identity evidence are excluded. The report tracks former-member
+coverage and retains former-member insider events with no sector match as unpaired
+outcomes. Form 4 uses a
+30-day cluster of two independent buyers and a combined $100,000 on stocks
+down at least 5% in a month. Enter after the filing date. Known planned trades
+are excluded and unknown plan status is counted. Earnings uses securely dated
+filing events and the first reaction close, followed by entry at the next
+session's close. The joined financial statements and consensus samples are not
+used as announcement-time inputs. The report includes 1-, 5-, and 20-session
+net excess returns, same-date/sector insider controls, and Cboe regime slices.
+Existing production scores are unaffected by these research commands.
