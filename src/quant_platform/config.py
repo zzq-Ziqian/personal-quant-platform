@@ -46,10 +46,17 @@ class IngestConfig(BaseModel):
     start_date: str = "2015-01-01"
     batch_size: int = Field(default=50, ge=1, le=200)
     max_retries: int = Field(default=3, ge=1, le=10)
+    min_symbol_coverage_ratio: float = Field(default=0.85, gt=0.0, le=1.0)
+    include_historical_sp500_prices: bool = True
     fred_rf_series: str = "DGS3MO"
     edgar_user_agent: str = "PersonalQuantPlatform/0.2.0 (personal-research@localhost)"
     edgar_rate_limit_rps: float = Field(default=7.0, gt=0.0, le=9.5)
     edgar_refresh_days: int = Field(default=7, ge=0)
+    pit_membership_url: str = (
+        "https://raw.githubusercontent.com/fja05680/sp500/master/"
+        "S%26P%20500%20Historical%20Components%20%26%20Changes%20(Updated).csv"
+    )
+    pit_membership_refresh_days: int = Field(default=7, ge=0)
 
 
 class CompositeWeights(BaseModel):
@@ -84,6 +91,7 @@ class CompositeWeights(BaseModel):
 
 
 class FeaturesConfig(BaseModel):
+    membership_mode: Literal["current", "pit"] = "current"
     min_price: float = Field(default=5.0, ge=0.0)
     min_adv_20d: float = Field(default=10_000_000.0, ge=0.0)
     min_history_days: int = Field(default=252, ge=22)
@@ -106,6 +114,7 @@ class SignalsConfig(BaseModel):
 
 class BacktestConfig(BaseModel):
     start_date: str = "2016-06-01"
+    end_date: str | None = None
     rebalance_frequency: Literal["monthly"] = "monthly"
     execution_lag_days: int = Field(default=1, ge=1, le=5)
     cost_bps_per_side: float = Field(default=10.0, ge=0.0)
@@ -113,6 +122,7 @@ class BacktestConfig(BaseModel):
     hysteresis_hold_rank: int = Field(default=40, ge=1)
     max_stocks_per_sector: int | None = Field(default=4, ge=1)
     park_unfilled_in_cash: bool = True
+    unresolved_exit_return: float = Field(default=0.0, ge=-1.0, le=1.0)
     etf_top_n: int = Field(default=3, ge=1)
 
     @model_validator(mode="after")

@@ -11,8 +11,14 @@ import polars as pl
 from quant_platform.backtest.engine import run_backtest
 from quant_platform.config import DEFAULT_CONFIG_PATH, load_config
 from quant_platform.features.momentum import build_features, compute_features
+from quant_platform.health import (
+    generate_data_health_report,
+    render_data_health_markdown,
+    save_data_health_artifacts,
+)
 from quant_platform.ingest.fundamentals import ingest_fundamentals
-from quant_platform.ingest.prices import ingest_prices
+from quant_platform.ingest.membership import ingest_pit_membership
+from quant_platform.ingest.prices import PartialRefreshError, ingest_prices
 from quant_platform.ingest.risk_free import ingest_risk_free
 from quant_platform.ingest.universe import build_universe
 from quant_platform.live.scanner import analyze_tickers, run_live_scan, scan_watchlist
@@ -60,6 +66,50 @@ def cli(ctx: click.Context, config_path: Path) -> None:
     store.ensure_dirs()
     ctx.obj["cfg"] = cfg
     ctx.obj["store"] = store
+
+
+@cli.command("ingest-membership")
+@click.option(
+    "--refresh-days",
+    type=int,
+    default=None,
+    help="Re-download raw membership seed if older than N days (0 forces fresh download).",
+)
+@click.pass_context
+def ingest_membership_cmd(ctx: click.Context, refresh_days: int | None) -> None:
+    """Ingest versioned point-in-time S&P 500 membership seed & dated ticker aliases."""
+    cfg = ctx.obj["cfg"]
+    store: LakehouseStore = ctx.obj["store"]
+
+    if refresh_days is not None:
+        cfg.ingest.pit_membership_refresh_days = refresh_days
+
+    click.echo("Ingesting versioned point-in-time S&P 500 membership seed (fja05680/sp500)...")
+    pit_df, meta = ingest_pit_membership(cfg.ingest, store)
+    click.echo(
+        f"Saved {pit_df.height:,} membership intervals ({meta['unique_securities_all_time']} unique securities, "
+        f"coverage {meta['coverage_start']} to {meta['coverage_end']}, sha256={meta['source_sha256'][:12]}...) "
+        f"-> {store.pit_membership_path}"
+    )
+    click.echo(f"Saved dated ticker aliases -> {store.ticker_aliases_path}")
+
+
+@cli.command("data-health")
+@click.option(
+    "--print-report/--no-print-report",
+    default=True,
+    show_default=True,
+    help="Print the Markdown data health report to stdout.",
+)
+@click.pass_context
+def data_health_cmd(ctx: click.Context, print_report: bool) -> None:
+    """Audit universe, PIT membership coverage, price integrity, corporate actions, and fundamentals."""
+    store: LakehouseStore = ctx.obj["store"]
+    rep = generate_data_health_report(store)
+    run_dir = save_data_health_artifacts(rep, store)
+    if print_report:
+        click.echo(render_data_health_markdown(rep))
+    click.echo(f"Saved data health report -> {run_dir}")
 
 
 @cli.command("ingest-fundamentals")
@@ -117,6 +167,19 @@ def ingest_fundamentals_cmd(
 @click.option("--start", "start_date", type=str, default=None, help="Override start date (YYYY-MM-DD).")
 @click.option("--end", "end_date", type=str, default=None, help="Optional end date (YYYY-MM-DD).")
 @click.option(
+    "--symbols",
+    "symbols_csv",
+    type=str,
+    default=None,
+    help="Optional comma-separated subset of symbols to backfill & merge into daily_prices.parquet.",
+)
+@click.option(
+    "--skip-membership",
+    is_flag=True,
+    default=False,
+    help="Skip PIT S&P 500 membership seed ingestion.",
+)
+@click.option(
     "--skip-prices",
     is_flag=True,
     default=False,
@@ -128,25 +191,62 @@ def ingest_fundamentals_cmd(
     default=False,
     help="Skip SEC EDGAR fundamentals ingestion.",
 )
+@click.option(
+    "--replace-prices",
+    is_flag=True,
+    default=False,
+    help="Replace daily_prices.parquet instead of safe-merging with existing history.",
+)
+@click.option(
+    "--allow-partial",
+    is_flag=True,
+    default=False,
+    help="Bypass coverage guard when provider returns partial symbols (e.g. historical delistings).",
+)
 @click.pass_context
 def ingest(
     ctx: click.Context,
     start_date: str | None,
     end_date: str | None,
+    symbols_csv: str | None,
+    skip_membership: bool,
     skip_prices: bool,
     skip_fundamentals: bool,
+    replace_prices: bool,
+    allow_partial: bool,
 ) -> None:
-    """Ingest S&P 500 universe, Index/Sector ETFs, SGOV, daily prices, FRED rates, and SEC fundamentals."""
+    """Ingest PIT membership, security master, daily prices (safe-merged), FRED rates, and SEC fundamentals."""
     cfg = ctx.obj["cfg"]
     store: LakehouseStore = ctx.obj["store"]
 
-    click.echo("1/4 Building universe (S&P 500 + Index/Sector ETFs + SGOV + custom tickers)...")
-    universe = build_universe(cfg.universe, store)
+    pit_mem: pl.DataFrame | None = None
+    if skip_membership:
+        click.echo("1/5 Skipping PIT S&P 500 membership seed (--skip-membership).")
+        if store.pit_membership_path.exists():
+            pit_mem = pl.read_parquet(store.pit_membership_path)
+    else:
+        click.echo("1/5 Ingesting versioned PIT S&P 500 membership seed & dated ticker aliases...")
+        pit_mem, meta = ingest_pit_membership(cfg.ingest, store)
+        click.echo(
+            f"    Saved {pit_mem.height:,} intervals ({meta['coverage_start']} to {meta['coverage_end']}, "
+            f"sha256={meta['source_sha256'][:12]}...) -> {store.pit_membership_path}"
+        )
+
+    click.echo("2/5 Building universe & security_master (S&P 500 current + historical + ETFs + watchlist)...")
+    universe = build_universe(
+        cfg.universe,
+        store,
+        pit_membership=pit_mem if cfg.ingest.include_historical_sp500_prices else None,
+        historical_start_date=cfg.ingest.start_date,
+        include_historical=cfg.ingest.include_historical_sp500_prices,
+    )
     counts = universe.group_by("asset_class").len().sort("asset_class").iter_rows(named=True)
     summary = ", ".join(f"{r['asset_class']}={r['len']}" for r in counts)
-    click.echo(f"    Saved {universe.height} symbols -> {store.universe_path} ({summary})")
+    click.echo(
+        f"    Saved {universe.height} symbols -> {store.universe_path} & {store.security_master_path} ({summary})"
+    )
 
-    click.echo(f"2/4 Fetching FRED risk-free series ({cfg.ingest.fred_rf_series})...")
+    click.echo(f"3/5 Fetching FRED risk-free series ({cfg.ingest.fred_rf_series})...")
     rf_df = ingest_risk_free(cfg.ingest, store, start_date=start_date)
     click.echo(
         f"    Saved {rf_df.height} daily rates "
@@ -154,35 +254,62 @@ def ingest(
     )
 
     if skip_prices:
-        click.echo("3/4 Skipping daily price download (--skip-prices).")
+        click.echo("4/5 Skipping daily price download (--skip-prices).")
     else:
-        symbols = universe["symbol"].to_list()
+        sec_id_map = {
+            str(r["symbol"]): str(r["security_id"])
+            for r in universe.select(["symbol", "security_id"]).iter_rows(named=True)
+        }
+        if symbols_csv:
+            symbols = [s.strip().upper() for s in symbols_csv.split(",") if s.strip()]
+            if replace_prices:
+                raise click.ClickException("--replace-prices requires a full-universe refresh.")
+            required_symbols = symbols
+        else:
+            symbols = [symbol for symbol in universe["symbol"] if "@" not in symbol]
+            required_symbols = universe.filter(
+                pl.col("is_sp500_current") | (pl.col("asset_class") != "equity")
+            )["symbol"].to_list()
+            if not required_symbols:
+                required_symbols = symbols
+
         click.echo(
-            f"3/4 Downloading daily prices for {len(symbols)} symbols "
+            f"4/5 Downloading daily prices + corporate actions for {len(symbols)} symbols "
             f"from {start_date or cfg.ingest.start_date} via yfinance..."
         )
 
         def _price_progress(done: int, total: int) -> None:
             click.echo(f"    Downloaded {done}/{total} symbols...")
 
-        prices = ingest_prices(
-            symbols=symbols,
-            cfg=cfg.ingest,
-            store=store,
-            start_date=start_date,
-            end_date=end_date,
-            progress_cb=_price_progress,
-        )
-        n_syms = prices.select("symbol").n_unique()
+        try:
+            prices, p_sum = ingest_prices(
+                symbols=symbols,
+                cfg=cfg.ingest,
+                store=store,
+                start_date=start_date,
+                end_date=end_date,
+                progress_cb=_price_progress,
+                replace_existing=replace_prices,
+                allow_partial=allow_partial,
+                required_symbols=required_symbols,
+                benchmark_symbols=[s for s in ("SPY", cfg.universe.cash_etf) if s in symbols],
+                sec_id_map=sec_id_map,
+            )
+        except PartialRefreshError as exc:
+            raise click.ClickException(str(exc)) from exc
+
         click.echo(
-            f"    Saved {prices.height:,} price rows across {n_syms} symbols "
-            f"({prices['date'].min()} to {prices['date'].max()}) -> {store.daily_prices_path}"
+            f"    Saved {p_sum.total_rows:,} rows across {p_sum.total_symbols_in_store} symbols "
+            f"(fetched={p_sum.fetched_symbols}/{p_sum.requested_symbols}, "
+            f"retried_recovered={p_sum.retried_recovered_symbols}, "
+            f"preserved_existing={p_sum.preserved_from_existing_symbols}, "
+            f"missing={len(p_sum.missing_symbols)}) -> {store.daily_prices_path}"
         )
 
     if skip_fundamentals:
-        click.echo("4/4 Skipping SEC EDGAR fundamentals (--skip-fundamentals).")
+        click.echo("5/5 Skipping SEC EDGAR fundamentals (--skip-fundamentals).")
     else:
-        click.echo("4/4 Ingesting SEC EDGAR point-in-time fundamentals...")
+        click.echo("5/5 Ingesting SEC EDGAR point-in-time fundamentals...")
         ctx.invoke(ingest_fundamentals_cmd, start_date=start_date, refresh_days=None)
 
 
@@ -234,20 +361,23 @@ def signal(
     cfg = ctx.obj["cfg"]
     store: LakehouseStore = ctx.obj["store"]
 
-    if not store.features_path.exists():
-        raise click.ClickException(
-            f"Missing {store.features_path}. Run `pq ingest` and `pq build-features` first."
-        )
-
-    features = pl.read_parquet(store.features_path)
-    risk_free = pl.read_parquet(store.risk_free_path) if store.risk_free_path.exists() else None
+    tables, manifest = _read_research_inputs(store)
+    features = _compute_research_features(cfg, tables, manifest)
+    risk_free = tables.get("risk_free")
     as_of = date.fromisoformat(as_of_str) if as_of_str else None
 
+    if cfg.features.membership_mode == "pit":
+        membership = tables["pit_sp500_membership"]
+        coverage_start = membership["coverage_start"].min()
+        coverage_end = membership["coverage_end"].max()
+        if as_of is not None and not coverage_start <= as_of <= coverage_end:
+            raise click.ClickException(f"Signal date outside membership coverage ({coverage_start} to {coverage_end}).")
+        features = features.filter(pl.col("date").is_between(coverage_start, coverage_end))
+
     ml_active = cfg.ml.enabled if use_ml is None else use_ml
+    manifest["use_ml"] = ml_active
     if ml_active:
-        if not store.daily_prices_path.exists():
-            raise click.ClickException("Missing daily_prices.parquet required for ML training.")
-        prices = pl.read_parquet(store.daily_prices_path)
+        prices = tables["daily_prices"]
         resolved_as_of = _resolve_as_of_date(features, as_of)
         prior_d = _resolve_prior_month_date(features, resolved_as_of)
         targets = [d for d in (prior_d, resolved_as_of) if d is not None]
@@ -255,14 +385,40 @@ def signal(
             f"Scoring equities with purged walk-forward ML ({cfg.ml.model_type.upper()}) "
             f"as of {resolved_as_of}..."
         )
-        features, _ = score_dates_with_ml(features, prices, cfg, target_dates=targets)
+        features, _ = score_dates_with_ml(
+            features, prices, cfg, target_dates=targets, corporate_exits=tables.get("corporate_exits")
+        )
 
+    if ml_active or cfg.features.membership_mode == "pit":
+        LakehouseStore.record_run_features(manifest, features, key="evaluated_features")
     report_data = generate_signals(features=features, cfg=cfg, risk_free=risk_free, as_of=as_of)
-    run_dir = save_signal_artifacts(report_data, cfg, store)
+    run_dir = save_signal_artifacts(report_data, cfg, store, manifest)
 
     if print_report:
         click.echo(render_signal_markdown(report_data, cash_etf=cfg.universe.cash_etf))
     click.echo(f"Saved signal artifacts -> {run_dir}")
+
+
+def _read_research_inputs(store: LakehouseStore) -> tuple[dict, dict]:
+    try:
+        return store.read_research_inputs()
+    except FileNotFoundError as exc:
+        raise click.ClickException(f"Missing curated input {exc.filename}. Run pq ingest first.") from exc
+
+
+def _compute_research_features(cfg, tables: dict, manifest: dict) -> pl.DataFrame:
+    pit_mem = tables.get("pit_sp500_membership")
+    if cfg.features.membership_mode == "pit" and (pit_mem is None or pit_mem.is_empty()):
+        raise click.ClickException("Run pq ingest-membership before using historical S&P 500 membership.")
+    features = compute_features(
+        prices=tables["daily_prices"],
+        universe=tables["universe"],
+        cfg=cfg.features,
+        pit_fundamentals=tables.get("pit_fundamentals"),
+        pit_membership=pit_mem,
+    )
+    LakehouseStore.record_run_features(manifest, features)
+    return features
 
 
 @cli.command("ml-backtest")
@@ -285,24 +441,30 @@ def ml_backtest(ctx: click.Context, model_type: str | None, print_report: bool) 
     cfg = ctx.obj["cfg"]
     store: LakehouseStore = ctx.obj["store"]
 
-    if not store.features_path.exists() or not store.daily_prices_path.exists():
-        raise click.ClickException(
-            "Missing curated prices or features. Run `pq ingest` and `pq build-features` first."
-        )
-
     if model_type is not None:
         cfg.ml.model_type = model_type
 
-    features = pl.read_parquet(store.features_path)
-    prices = pl.read_parquet(store.daily_prices_path)
-    risk_free = pl.read_parquet(store.risk_free_path) if store.risk_free_path.exists() else None
+    tables, manifest = _read_research_inputs(store)
+    prices = tables["daily_prices"]
+    risk_free = tables.get("risk_free")
+    pit_mem = tables.get("pit_sp500_membership")
+    corp_exits = tables.get("corporate_exits")
+    features = _compute_research_features(cfg, tables, manifest)
 
     click.echo(
         f"Running purged walk-forward ML ({cfg.ml.model_type.upper()}, "
         f"min_train={cfg.ml.min_train_months}m, features={len(cfg.ml.feature_columns)})..."
     )
-    ml_res = run_walkforward_ml(features=features, prices=prices, cfg=cfg, risk_free=risk_free)
-    run_dir = save_ml_artifacts(ml_res, cfg, store)
+    ml_res = run_walkforward_ml(
+        features=features,
+        prices=prices,
+        cfg=cfg,
+        risk_free=risk_free,
+        pit_membership=pit_mem,
+        corporate_exits=corp_exits,
+    )
+    LakehouseStore.record_run_features(manifest, ml_res.scored_features, key="evaluated_features")
+    run_dir = save_ml_artifacts(ml_res, cfg, store, manifest)
 
     if print_report:
         click.echo(render_ml_markdown(ml_res, cfg))
@@ -311,6 +473,7 @@ def ml_backtest(ctx: click.Context, model_type: str | None, print_report: bool) 
 
 @cli.command()
 @click.option("--start", "start_date", type=str, default=None, help="Override backtest start date (YYYY-MM-DD).")
+@click.option("--end", "end_date", type=str, default=None, help="Override backtest end date (YYYY-MM-DD).")
 @click.option(
     "--print-report/--no-print-report",
     default=True,
@@ -318,25 +481,37 @@ def ml_backtest(ctx: click.Context, model_type: str | None, print_report: bool) 
     help="Print the rendered Markdown backtest tearsheet to stdout.",
 )
 @click.pass_context
-def backtest(ctx: click.Context, start_date: str | None, print_report: bool) -> None:
-    """Run monthly walk-forward backtest, Rank IC, quintiles, and per-factor diagnostics."""
+def backtest(
+    ctx: click.Context,
+    start_date: str | None,
+    end_date: str | None,
+    print_report: bool,
+) -> None:
+    """Run monthly walk-forward backtest, Rank IC, quintiles, attribution, and coverage audit."""
     cfg = ctx.obj["cfg"]
     store: LakehouseStore = ctx.obj["store"]
 
-    if not store.features_path.exists() or not store.daily_prices_path.exists():
-        raise click.ClickException(
-            "Missing curated prices or features. Run `pq ingest` and `pq build-features` first."
-        )
-
     if start_date is not None:
         cfg.backtest.start_date = start_date
+    if end_date is not None:
+        cfg.backtest.end_date = end_date
 
-    features = pl.read_parquet(store.features_path)
-    prices = pl.read_parquet(store.daily_prices_path)
-    risk_free = pl.read_parquet(store.risk_free_path) if store.risk_free_path.exists() else None
+    tables, manifest = _read_research_inputs(store)
+    prices = tables["daily_prices"]
+    risk_free = tables.get("risk_free")
+    pit_mem = tables.get("pit_sp500_membership")
+    corp_exits = tables.get("corporate_exits")
+    features = _compute_research_features(cfg, tables, manifest)
 
-    result = run_backtest(features=features, prices=prices, cfg=cfg, risk_free=risk_free)
-    run_dir = save_backtest_artifacts(result, cfg, store)
+    result = run_backtest(
+        features=features,
+        prices=prices,
+        cfg=cfg,
+        risk_free=risk_free,
+        pit_membership=pit_mem,
+        corporate_exits=corp_exits,
+    )
+    run_dir = save_backtest_artifacts(result, cfg, store, manifest)
 
     if print_report:
         click.echo(render_backtest_markdown(result, cfg))
@@ -350,11 +525,23 @@ def backtest(ctx: click.Context, start_date: str | None, print_report: bool) -> 
     "start_date",
     type=str,
     default=None,
-    help="Common backtest start date (YYYY-MM-DD) for apples-to-apples OOS comparison.",
+    help="Common backtest start date (YYYY-MM-DD) for apples-to-apples comparison.",
+)
+@click.option(
+    "--end",
+    "end_date",
+    type=str,
+    default=None,
+    help="Common backtest end date (YYYY-MM-DD) — defaults to PIT seed coverage_end when comparing PIT.",
 )
 @click.pass_context
-def compare(ctx: click.Context, config_paths: tuple[Path, ...], start_date: str | None) -> None:
-    """Compare two or more rules/ML configs side-by-side on the same curated Parquet tables."""
+def compare(
+    ctx: click.Context,
+    config_paths: tuple[Path, ...],
+    start_date: str | None,
+    end_date: str | None,
+) -> None:
+    """Compare two or more rules/ML/membership configs side-by-side on identical dates."""
     if len(config_paths) < 2:
         raise click.ClickException("Provide at least two config paths to compare.")
 
@@ -370,29 +557,74 @@ def compare(ctx: click.Context, config_paths: tuple[Path, ...], start_date: str 
         if store.pit_fundamentals_path.exists()
         else None
     )
+    pit_mem = (
+        pl.read_parquet(store.pit_membership_path) if store.pit_membership_path.exists() else None
+    )
+    corp_exits = (
+        pl.read_parquet(store.corporate_exits_path) if store.corporate_exits_path.exists() else None
+    )
 
     loaded = [(p.stem, load_config(p)) for p in config_paths]
+    any_pit = any(c.features.membership_mode == "pit" for _, c in loaded)
 
-    # Pre-score any ML configs and determine common start date if any ML config is included
+    end_limits = [date.fromisoformat(end_date)] if end_date else [
+        date.fromisoformat(c.backtest.end_date) for _, c in loaded if c.backtest.end_date
+    ]
+    if any_pit:
+        if pit_mem is None or pit_mem.is_empty():
+            raise click.ClickException("Run pq ingest-membership before comparing historical membership.")
+        end_limits.append(pit_mem["coverage_end"].max())
+    common_end = min(end_limits).isoformat() if end_limits else None
+
     prepared: list[tuple[str, object, pl.DataFrame]] = []
     inferred_starts: list[str] = []
     for name, c in loaded:
-        feats = compute_features(prices, universe, c.features, pit_fundamentals=pit_fund)
-        if c.ml.enabled:
-            ml_res = run_walkforward_ml(feats, prices, c, risk_free=risk_free)
+        c_run = c.model_copy(deep=True)
+        if common_end is not None:
+            c_run.backtest.end_date = common_end
+        feats = compute_features(
+            prices,
+            universe,
+            c_run.features,
+            pit_fundamentals=pit_fund,
+            pit_membership=pit_mem,
+        )
+        if c_run.ml.enabled:
+            ml_res = run_walkforward_ml(
+                feats,
+                prices,
+                c_run,
+                risk_free=risk_free,
+                pit_membership=pit_mem,
+                corporate_exits=corp_exits,
+            )
             feats = ml_res.scored_features
             inferred_starts.append(ml_res.oos_start_date.isoformat())
         else:
-            inferred_starts.append(c.backtest.start_date)
-        prepared.append((name, c, feats))
+            inferred_starts.append(c_run.backtest.start_date)
+        prepared.append((name, c_run, feats))
 
     common_start = start_date or max(inferred_starts)
+    for (_, c, _), inferred_start in zip(prepared, inferred_starts, strict=True):
+        if c.ml.enabled:
+            common_start = max(common_start, inferred_start)
+    if any_pit:
+        common_start = max(common_start, pit_mem["coverage_start"].min().isoformat())
+
 
     results = []
     for name, c, feats in prepared:
         c_eval = c.model_copy(deep=True)
         c_eval.backtest.start_date = common_start
-        res = run_backtest(feats, prices, c_eval, risk_free=risk_free)
+        c_eval.backtest.end_date = common_end
+        res = run_backtest(
+            feats,
+            prices,
+            c_eval,
+            risk_free=risk_free,
+            pit_membership=pit_mem,
+            corporate_exits=corp_exits,
+        )
         results.append((name, res))
 
     first_res = results[0][1]
@@ -400,31 +632,33 @@ def compare(ctx: click.Context, config_paths: tuple[Path, ...], start_date: str 
         f"\n# Side-by-Side Strategy Comparison (`{first_res.start_date}` to `{first_res.end_date}`)\n"
     )
     click.echo(
-        "| Config | CAGR | Ann. Vol | Sharpe (vs RF) | Max DD | Calmar "
-        "| Ann. Turnover | Mean Rank IC | IC t-stat | Buy - EW Spread |"
+        "| Config | Mode | CAGR | Ann. Vol | Sharpe | Beta | Max DD | Turnover "
+        "| Rank IC | Buy - EW Mem | Buy - EW Elig | Buy - SPY | Cov % | Unres. Exits |"
     )
-    click.echo("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    click.echo(
+        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )
     for name, res in results:
         b = res.metrics["stock_buy_ideas"]
-        ew = res.metrics["ew_sp500"]
+        ew_m = res.metrics["ew_sp500_members"]
+        ew_e = res.metrics["ew_eligible"]
+        spy_m = res.metrics["spy"]
         ic = res.ic_stats
+        aud = res.audit
+        cov_s = f"{aud.avg_member_price_coverage_pct:.1f}%" if aud.avg_member_price_coverage_pct else "-"
         click.echo(
-            f"| **{name}** | {b.cagr * 100:+.1f}% | {b.annual_vol * 100:.1f}% | "
-            f"{b.sharpe_vs_rf:.2f} | {b.max_drawdown * 100:+.1f}% | {b.calmar:.2f} | "
-            f"{b.annual_turnover * 100:.1f}% | {ic.mean_ic:+.4f} | {ic.ic_tstat:+.2f} | "
-            f"{(b.cagr - ew.cagr) * 100:+.1f}% |"
+            f"| **{name}** | `{aud.membership_mode}` | {b.cagr * 100:+.1f}% | "
+            f"{b.annual_vol * 100:.1f}% | {b.sharpe_vs_rf:.2f} | {res.attribution.beta_vs_spy:.2f} | "
+            f"{b.max_drawdown * 100:+.1f}% | {b.annual_turnover * 100:.1f}% | "
+            f"{ic.mean_ic:+.4f} | {(b.cagr - ew_m.cagr) * 100:+.1f}% | "
+            f"{(b.cagr - ew_e.cagr) * 100:+.1f}% | {(b.cagr - spy_m.cagr) * 100:+.1f}% | "
+            f"{cov_s} | {aud.unresolved_exits_count} |"
         )
-    ew_m = first_res.metrics["ew_sp500"]
-    spy_m = first_res.metrics["spy"]
+    spy_b = first_res.metrics["spy"]
     click.echo(
-        f"| _Equal-Weight S&P 500_ | {ew_m.cagr * 100:+.1f}% | {ew_m.annual_vol * 100:.1f}% | "
-        f"{ew_m.sharpe_vs_rf:.2f} | {ew_m.max_drawdown * 100:+.1f}% | {ew_m.calmar:.2f} | "
-        f"{ew_m.annual_turnover * 100:.1f}% | - | - | +0.0% |"
-    )
-    click.echo(
-        f"| _SPY (Cap-Weight)_ | {spy_m.cagr * 100:+.1f}% | {spy_m.annual_vol * 100:.1f}% | "
-        f"{spy_m.sharpe_vs_rf:.2f} | {spy_m.max_drawdown * 100:+.1f}% | {spy_m.calmar:.2f} | "
-        f"{spy_m.annual_turnover * 100:.1f}% | - | - | {(spy_m.cagr - ew_m.cagr) * 100:+.1f}% |"
+        f"| _SPY (Cap-Weight)_ | `etf` | {spy_b.cagr * 100:+.1f}% | {spy_b.annual_vol * 100:.1f}% | "
+        f"{spy_b.sharpe_vs_rf:.2f} | 1.00 | {spy_b.max_drawdown * 100:+.1f}% | "
+        f"{spy_b.annual_turnover * 100:.1f}% | - | - | - | +0.0% | - | 0 |"
     )
 
 
@@ -437,12 +671,16 @@ def run_all(ctx: click.Context, start_date: str | None) -> None:
         ingest,
         start_date=start_date,
         end_date=None,
+        symbols_csv=None,
+        skip_membership=False,
         skip_prices=False,
         skip_fundamentals=False,
+        replace_prices=False,
+        allow_partial=False,
     )
     ctx.invoke(build_features_cmd)
-    ctx.invoke(backtest, start_date=None, print_report=True)
-    ctx.invoke(signal, as_of_str=None, print_report=True)
+    ctx.invoke(backtest, start_date=None, end_date=None, print_report=True)
+    ctx.invoke(signal, as_of_str=None, use_ml=None, print_report=True)
 
 
 @cli.command()

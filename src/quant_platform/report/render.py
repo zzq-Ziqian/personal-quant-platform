@@ -176,6 +176,7 @@ def save_signal_artifacts(
     data: SignalReportData,
     cfg: PlatformConfig,
     store: LakehouseStore,
+    manifest: dict | None = None,
 ) -> Path:
     """Persist immutable signal memo (Markdown + CSVs + config snapshot) under data/runs/."""
     run_dir = store.create_run_dir(f"signal_{data.as_of_date.isoformat()}")
@@ -194,6 +195,10 @@ def save_signal_artifacts(
         data.sector_etf_ideas.write_csv(run_dir / "sector_etf_ideas.csv")
 
     store.write_json(cfg.model_dump(mode="json"), run_dir / "config_snapshot.json")
+    store.write_json(
+        (manifest or {}) | {"run_type": "signal", "as_of_date": data.as_of_date.isoformat()},
+        run_dir / "run_manifest.json",
+    )
     return run_dir
 
 
@@ -204,8 +209,9 @@ def render_backtest_markdown(result: BacktestResult, cfg: PlatformConfig) -> str
         "stock_buy_ideas": f"Stock Buy Ideas (Top {bt.stock_top_n}, Hold <= {bt.hysteresis_hold_rank}{sec_note})",
         "stock_sell_ideas": f"Stock Sell Ideas (Bottom {bt.stock_top_n})",
         "etf_buy_ideas": f"ETF Buy Ideas (Top {bt.etf_top_n} Dual Momentum)",
-        "ew_sp500": "Equal-Weight S&P 500 Universe",
-        "spy": "SPY (S&P 500 Cap-Weight ETF)",
+        "ew_sp500_members": "EW Priced S&P 500 Members",
+        "ew_eligible": "EW Historically Eligible Basket",
+        "spy": "SPY (Cap-Weight S&P 500 ETF)",
         "cash_sgov": f"Cash / Risk-Free ({cfg.universe.cash_etf} + {cfg.ingest.fred_rf_series})",
     }
 
@@ -213,18 +219,26 @@ def render_backtest_markdown(result: BacktestResult, cfg: PlatformConfig) -> str
         f"# Walk-Forward Backtest & Factor Validation ({result.start_date} to {result.end_date})",
         "",
         f"- **Rebalances:** {result.rebalance_count} monthly periods "
-        f"(execution lag: `T+{bt.execution_lag_days}`, "
+        f"(membership: `{result.audit.membership_mode}`, execution lag: `T+{bt.execution_lag_days}`, "
         f"cost: `{bt.cost_bps_per_side:.0f} bps/side`)",
         f"- **Data Caveat:** {result.provider_note}",
         "",
-        "## 1. Strategy vs. Benchmark Performance (Net of Trading Costs)",
+        "## 1. Strategy vs. Matched Benchmarks (Net of Trading Costs)",
         "",
         "| Strategy / Benchmark | CAGR | Ann. Vol | Sharpe (vs RF) "
         "| Max DD | Calmar | Ann. Turnover | Avg Cash | Total Return |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
-    for key in ("stock_buy_ideas", "stock_sell_ideas", "etf_buy_ideas", "ew_sp500", "spy", "cash_sgov"):
+    for key in (
+        "stock_buy_ideas",
+        "stock_sell_ideas",
+        "etf_buy_ideas",
+        "ew_sp500_members",
+        "ew_eligible",
+        "spy",
+        "cash_sgov",
+    ):
         m = result.metrics[key]
         lines.append(
             f"| **{label_map[key]}** | {_pct(m.cagr)} | {_pct(m.annual_vol, signed=False)} | "
@@ -235,16 +249,66 @@ def render_backtest_markdown(result: BacktestResult, cfg: PlatformConfig) -> str
 
     buy_m = result.metrics["stock_buy_ideas"]
     sell_m = result.metrics["stock_sell_ideas"]
-    ew_m = result.metrics["ew_sp500"]
+    mem_m = result.metrics["ew_sp500_members"]
+    elig_m = result.metrics["ew_eligible"]
+    attr = result.attribution
+    aud = result.audit
+
     lines.extend(
         [
             "",
-            "### Key Spreads (Survivorship-Adjusted Selection Edge)",
-            f"- **Buy Ideas vs. Equal-Weight S&P 500 CAGR Spread:** "
-            f"{_pct(buy_m.cagr - ew_m.cagr)} (Sharpe delta: {buy_m.sharpe_vs_rf - ew_m.sharpe_vs_rf:+.2f})",
-            f"- **Buy Ideas vs. Sell Ideas CAGR Spread:** {_pct(buy_m.cagr - sell_m.cagr)}",
+            "## 2. Portfolio Attribution, Beta & Coverage Audit",
             "",
-            "## 2. Composite Cross-Sectional Factor Predictive Power (Monthly Rank IC)",
+            f"- **Buy Ideas vs. EW S&P 500 Members:** CAGR spread `{_pct(buy_m.cagr - mem_m.cagr)}` | "
+            f"Active Return `{_pct(attr.active_return_vs_members)}` | IR `{attr.info_ratio_vs_members:+.2f}`",
+            f"- **Buy Ideas vs. EW Historically Eligible:** CAGR spread `{_pct(buy_m.cagr - elig_m.cagr)}` | "
+            f"Active Return `{_pct(attr.active_return_vs_eligible)}` | IR `{attr.info_ratio_vs_eligible:+.2f}`",
+            f"- **Buy Ideas vs. Sell Ideas CAGR Spread:** `{_pct(buy_m.cagr - sell_m.cagr)}`",
+            f"- **CAPM vs. SPY:** Ann. Alpha `{_pct(attr.capm_alpha_annual)}` | "
+            f"Market Beta `{attr.beta_vs_spy:.2f}` | R² `{attr.r_squared_vs_spy:.2f}` | "
+            f"Active IR vs SPY `{attr.info_ratio_vs_spy:+.2f}`",
+            f"- **Coverage:** avg members with prices=`{aud.avg_members_with_prices}`, "
+            f"avg eligible=`{aud.avg_eligible_equities}`"
+            + (
+                f", PIT price coverage mean=`{aud.avg_member_price_coverage_pct}%` "
+                f"(min=`{aud.min_member_price_coverage_pct}%`, "
+                f"seed=`{aud.pit_coverage_start}`..`{aud.pit_coverage_end}`)"
+                if aud.avg_member_price_coverage_pct is not None
+                else ""
+            ),
+            f"- **Execution & Exit Integrity:** unfilled_entries=`{aud.unfilled_entries_count}`, "
+            f"halts=`{aud.halt_events_count}`, resolved_corporate_exits=`{aud.resolved_exits_count}`, "
+            f"unresolved_exits=`{aud.unresolved_exits_count}`",
+        ]
+    )
+    if aud.unresolved_exits_count > 0:
+        lines.append(
+            f"- **Unresolved Exit Sensitivity:** Buy CAGR=`{_pct(buy_m.cagr)}` "
+            f"(at `{_pct(bt.unresolved_exit_return)}` exit) | "
+            f"if -30% loss=`{_pct(aud.buy_cagr_if_unresolved_minus_30pct)}` | "
+            f"if -100% loss=`{_pct(aud.buy_cagr_if_unresolved_minus_100pct)}`"
+        )
+
+    if not result.sector_attribution.is_empty():
+        lines.extend(
+            [
+                "",
+                "### Sector Exposure (Stock Buy Ideas Sleeve)",
+                "",
+                "| GICS Sector | Avg Weight | Max Weight | % Months Held |",
+                "| :--- | ---: | ---: | ---: |",
+            ]
+        )
+        for r in result.sector_attribution.head(8).iter_rows(named=True):
+            lines.append(
+                f"| {r['gics_sector']} | {_pct(r['avg_weight'], signed=False)} | "
+                f"{_pct(r['max_weight'], signed=False)} | {_pct(r['pct_months_held'], signed=False)} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 3. Composite Cross-Sectional Factor Predictive Power (Monthly Rank IC)",
             "",
             f"- **Months Evaluated:** {result.ic_stats.months}",
             f"- **Mean Monthly Rank IC (Spearman):** `{result.ic_stats.mean_ic:+.4f}`",
@@ -253,7 +317,7 @@ def render_backtest_markdown(result: BacktestResult, cfg: PlatformConfig) -> str
             f"- **IC t-stat:** `{result.ic_stats.ic_tstat:+.2f}`",
             f"- **% Positive IC Months:** `{result.ic_stats.pct_positive * 100:.1f}%`",
             "",
-            "## 3. Composite Quintile Spread (Q1 Top 20% vs. Q5 Bottom 20%, Gross Monthly Rebalance)",
+            "## 4. Composite Quintile Spread (Q1 Top 20% vs. Q5 Bottom 20%, Gross Monthly Rebalance)",
             "",
         ]
     )
@@ -272,7 +336,7 @@ def render_backtest_markdown(result: BacktestResult, cfg: PlatformConfig) -> str
     lines.extend(
         [
             "",
-            "## 4. Per-Factor Diagnostics (Individual Alpha Contribution)",
+            "## 5. Per-Factor Diagnostics (Individual Alpha Contribution)",
             "",
         ]
     )
@@ -299,8 +363,9 @@ def save_backtest_artifacts(
     result: BacktestResult,
     cfg: PlatformConfig,
     store: LakehouseStore,
+    manifest: dict | None = None,
 ) -> Path:
-    """Persist backtest tearsheet, daily returns Parquet, IC & factor CSVs, and config snapshot."""
+    """Persist backtest tearsheet, returns, attribution, exits, and SHA-256 input manifest."""
     run_dir = store.create_run_dir("backtest")
     md = render_backtest_markdown(result, cfg)
     (run_dir / "backtest_report.md").write_text(md, encoding="utf-8")
@@ -311,6 +376,10 @@ def save_backtest_artifacts(
         result.quintile_summary.write_csv(run_dir / "quintiles.csv")
     if not result.factor_diagnostics.is_empty():
         result.factor_diagnostics.write_csv(run_dir / "factor_diagnostics.csv")
+    if not result.sector_attribution.is_empty():
+        result.sector_attribution.write_csv(run_dir / "sector_attribution.csv")
+    if not result.unresolved_exits.is_empty():
+        result.unresolved_exits.write_csv(run_dir / "unresolved_exits.csv")
 
     summary_json = {
         "start_date": result.start_date.isoformat(),
@@ -318,10 +387,21 @@ def save_backtest_artifacts(
         "rebalance_count": result.rebalance_count,
         "provider_note": result.provider_note,
         "ic_stats": asdict(result.ic_stats),
+        "attribution": asdict(result.attribution),
+        "audit": asdict(result.audit),
         "metrics": {k: asdict(v) for k, v in result.metrics.items()},
     }
     store.write_json(summary_json, run_dir / "metrics.json")
     store.write_json(cfg.model_dump(mode="json"), run_dir / "config_snapshot.json")
+    store.write_json(
+        (manifest or {}) | {
+            "run_type": "backtest",
+            "membership_mode": result.audit.membership_mode,
+            "start_date": result.start_date.isoformat(),
+            "end_date": result.end_date.isoformat(),
+        },
+        run_dir / "run_manifest.json",
+    )
     return run_dir
 
 
@@ -355,7 +435,8 @@ def render_ml_markdown(ml_res: MLWalkForwardResult, cfg: PlatformConfig) -> str:
     for key, lbl in (
         ("stock_buy_ideas", f"ML Buy Ideas ({ml_res.model_type.upper()})"),
         ("stock_sell_ideas", f"ML Sell Ideas ({ml_res.model_type.upper()})"),
-        ("ew_sp500", "Equal-Weight S&P 500 Universe"),
+        ("ew_sp500_members", "EW Priced S&P 500 Members"),
+        ("ew_eligible", "EW Historically Eligible Basket"),
         ("spy", "SPY (Cap-Weight S&P 500)"),
         ("cash_sgov", f"Cash / Risk-Free ({cfg.universe.cash_etf} + {cfg.ingest.fred_rf_series})"),
     ):
@@ -367,11 +448,18 @@ def render_ml_markdown(ml_res: MLWalkForwardResult, cfg: PlatformConfig) -> str:
         )
 
     ic = full_bt.ic_stats
+    attr = full_bt.attribution
     lines.extend(
         [
             "",
             f"- **Full OOS Monthly Rank IC:** `{ic.mean_ic:+.4f}` "
             f"(IR `{ic.ic_ir:+.2f}`, t-stat `{ic.ic_tstat:+.2f}`, % positive `{ic.pct_positive * 100:.1f}%`)",
+            f"- **CAPM vs. SPY:** Ann. Alpha `{_pct(attr.capm_alpha_annual)}` | "
+            f"Beta `{attr.beta_vs_spy:.2f}` | R² `{attr.r_squared_vs_spy:.2f}`",
+            f"- **ML Audit:** scored=`{ml_res.total_candidates_scored:,}`, "
+            f"missing_oos_predictions=`{ml_res.missing_oos_predictions}` (strict ML-only, zero rule fallback), "
+            f"unlabeled_training_candidates=`{ml_res.unlabeled_training_candidates}`, "
+            f"unresolved_exits=`{full_bt.audit.unresolved_exits_count}`",
             "",
         ]
     )
@@ -380,7 +468,7 @@ def render_ml_markdown(ml_res: MLWalkForwardResult, cfg: PlatformConfig) -> str:
         ho_ic = ho_bt.ic_stats
         lines.extend(
             [
-                f"## 2. Untouched Holdout Window (`{ho_bt.start_date}` to `{ho_bt.end_date}`)",
+                f"## 2. Rolling Out-of-Sample Holdout Window (`{ho_bt.start_date}` to `{ho_bt.end_date}`)",
                 "",
                 "| Strategy / Benchmark | CAGR | Ann. Vol | Sharpe (vs RF) "
                 "| Max DD | Ann. Turnover | Total Return |",
@@ -440,6 +528,7 @@ def save_ml_artifacts(
     ml_res: MLWalkForwardResult,
     cfg: PlatformConfig,
     store: LakehouseStore,
+    manifest: dict | None = None,
 ) -> Path:
     """Persist walk-forward ML tearsheet, weights CSV, OOS returns Parquet, and config."""
     run_dir = store.create_run_dir(f"ml_{ml_res.model_type}")
@@ -471,4 +560,14 @@ def save_ml_artifacts(
     }
     store.write_json(summary, run_dir / "ml_metrics.json")
     store.write_json(cfg.model_dump(mode="json"), run_dir / "config_snapshot.json")
+    store.write_json(
+        (manifest or {}) | {
+            "run_type": f"ml_{ml_res.model_type}",
+            "membership_mode": ml_res.full_oos_backtest.audit.membership_mode,
+            "oos_start_date": ml_res.oos_start_date.isoformat(),
+            "oos_end_date": ml_res.oos_end_date.isoformat(),
+            "missing_oos_predictions": ml_res.missing_oos_predictions,
+        },
+        run_dir / "run_manifest.json",
+    )
     return run_dir
