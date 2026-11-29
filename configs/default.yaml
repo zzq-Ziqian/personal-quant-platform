@@ -1,0 +1,153 @@
+# Personal Quant Platform — Default Configuration (v2 Multi-Factor: Momentum + Low-Vol + SEC EDGAR PIT Quality)
+
+paths:
+  raw_dir: data/raw
+  curated_dir: data/curated
+  features_dir: data/features
+  runs_dir: data/runs
+
+universe:
+  include_sp500: true
+  # Non-S&P 500 tickers automatically added to the curated Parquet universe
+  custom_tickers:
+    - NIO
+    - MRVL
+    - ANT
+    - CBRS
+    - ALAB
+    - BE
+    - SKHY
+    - SPCX
+    - CRWV
+    - HOOD
+    - IREN
+    - TSM
+    - RKLB
+    - SOFI
+  # Full personal watchlist evaluated by `pq watchlist`
+  watchlist:
+    - NIO
+    - MRVL
+    - ANT
+    - CBRS
+    - GLW
+    - ALAB
+    - BE
+    - SKHY
+    - MU
+    - SPCX
+    - INTC
+    - CRWV
+    - MSFT
+    - HOOD
+    - IREN
+    - TSM
+    - RKLB
+    - SOFI
+    - NVDA
+    - AVGO
+    - SPY
+    - AMD
+    - PLTR
+    - TSLA
+    - AMZN
+    - GOOGL
+    - META
+    - AAPL
+    - OXY
+  # Symbols you currently hold (highlighted separately in `pq watchlist` & `pq live`)
+  positions:
+    - NIO
+    - MU
+    - MSFT
+    - SOFI
+    - NVDA
+    - GOOGL
+    - OXY
+  # Broad index ETFs evaluated for Buy / Neutral / Sell ideas
+  index_etfs:
+    - symbol: SPY
+      name: SPDR S&P 500 ETF Trust
+    - symbol: QQQ
+      name: Invesco QQQ Trust (Nasdaq 100)
+    - symbol: IWM
+      name: iShares Russell 2000 ETF
+    - symbol: DIA
+      name: SPDR Dow Jones Industrial Average ETF
+    - symbol: VTI
+      name: Vanguard Total Stock Market ETF
+    - symbol: VXUS
+      name: Vanguard Total International Stock ETF
+  # S&P 500 GICS sector ETFs evaluated for Buy / Neutral / Sell ideas
+  sector_etfs:
+    - symbol: XLK
+      name: Technology Select Sector SPDR
+    - symbol: XLF
+      name: Financial Select Sector SPDR
+    - symbol: XLV
+      name: Health Care Select Sector SPDR
+    - symbol: XLE
+      name: Energy Select Sector SPDR
+    - symbol: XLI
+      name: Industrial Select Sector SPDR
+    - symbol: XLY
+      name: Consumer Discretionary Select Sector SPDR
+    - symbol: XLP
+      name: Consumer Staples Select Sector SPDR
+    - symbol: XLU
+      name: Utilities Select Sector SPDR
+    - symbol: XLB
+      name: Materials Select Sector SPDR
+    - symbol: XLRE
+      name: Real Estate Select Sector SPDR
+    - symbol: XLC
+      name: Communication Services Select Sector SPDR
+  # Cash / risk-free parking ETF (used as RF & cash hurdle)
+  cash_etf: SGOV
+
+ingest:
+  start_date: "2015-01-01"
+  batch_size: 50
+  max_retries: 3
+  fred_rf_series: DGS3MO
+  edgar_user_agent: "PersonalQuantPlatform/0.2.0 (personal-research@localhost)"
+  edgar_rate_limit_rps: 7.0
+  edgar_refresh_days: 7
+
+features:
+  min_price: 5.0
+  min_adv_20d: 10000000.0   # $10M 20-day avg daily dollar volume
+  min_history_days: 252     # Require >= 1 trading year before scoring
+  zscore_clip: 3.0
+  filing_lag_days: 1        # SEC filing available starting filed_date + 1 day
+  max_fundamental_staleness_days: 450
+  sector_neutral_fundamentals: true  # Z-score profitability & quality within each GICS sector
+  composite_weights:
+    # Price & Risk (55%)
+    risk_adj_mom_12_1: 0.25
+    mom_12_1: 0.15
+    low_vol_126d: 0.15
+    # Point-in-Time SEC EDGAR Fundamentals (45% — split-immune quality & profitability)
+    op_profitability: 0.20  # TTM Operating Income / Total Assets
+    fcf_to_assets: 0.15     # TTM Free Cash Flow / Total Assets
+    accruals_quality: 0.10  # (TTM Operating Cash Flow - Net Income) / Total Assets
+
+signals:
+  stock_buy_top_n: 20
+  stock_sell_bottom_n: 20
+  max_stocks_per_sector: 4          # Cap Buy ideas to max 4 stocks per GICS sector (20% max)
+  require_uptrend_for_buy: true     # Require adj_close > 200d SMA for Buy ideas
+  require_downtrend_for_sell: false
+  etf_buy_top_fraction: 0.40        # Top 40% of ETFs passing absolute trend + excess mom > SGOV -> BUY
+  etf_require_excess_mom_over_rf: true
+
+backtest:
+  start_date: "2016-06-01"          # Leaves >1yr warm-up from 2015-01-01
+  rebalance_frequency: monthly
+  execution_lag_days: 1             # Signal at month-end t, execute at t+1 close
+  cost_bps_per_side: 10.0           # 10 bps per side transaction cost
+  stock_top_n: 20
+  hysteresis_hold_rank: 40          # Buy top 20, keep holding until rank > 40
+  max_stocks_per_sector: 4          # Sector concentration cap in validation
+  park_unfilled_in_cash: true       # Unfilled slots earn SGOV / FRED DGS3MO return
+  etf_top_n: 3

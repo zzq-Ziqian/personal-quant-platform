@@ -1,0 +1,116 @@
+# Personal Quant Platform — v3 Walk-Forward ML Cross-Sectional Ranker (RidgeCV)
+# Learns factor weights strictly out-of-sample using purged expanding-window training.
+
+paths:
+  raw_dir: data/raw
+  curated_dir: data/curated
+  features_dir: data/features
+  runs_dir: data/runs
+
+universe:
+  include_sp500: true
+  custom_tickers: []
+  index_etfs:
+    - symbol: SPY
+      name: SPDR S&P 500 ETF Trust
+    - symbol: QQQ
+      name: Invesco QQQ Trust (Nasdaq 100)
+    - symbol: IWM
+      name: iShares Russell 2000 ETF
+    - symbol: DIA
+      name: SPDR Dow Jones Industrial Average ETF
+    - symbol: VTI
+      name: Vanguard Total Stock Market ETF
+    - symbol: VXUS
+      name: Vanguard Total International Stock ETF
+  sector_etfs:
+    - symbol: XLK
+      name: Technology Select Sector SPDR
+    - symbol: XLF
+      name: Financial Select Sector SPDR
+    - symbol: XLV
+      name: Health Care Select Sector SPDR
+    - symbol: XLE
+      name: Energy Select Sector SPDR
+    - symbol: XLI
+      name: Industrial Select Sector SPDR
+    - symbol: XLY
+      name: Consumer Discretionary Select Sector SPDR
+    - symbol: XLP
+      name: Consumer Staples Select Sector SPDR
+    - symbol: XLU
+      name: Utilities Select Sector SPDR
+    - symbol: XLB
+      name: Materials Select Sector SPDR
+    - symbol: XLRE
+      name: Real Estate Select Sector SPDR
+    - symbol: XLC
+      name: Communication Services Select Sector SPDR
+  cash_etf: SGOV
+
+ingest:
+  start_date: "2015-01-01"
+  batch_size: 50
+  max_retries: 3
+  fred_rf_series: DGS3MO
+  edgar_user_agent: "PersonalQuantPlatform/0.2.0 (personal-research@localhost)"
+  edgar_rate_limit_rps: 7.0
+  edgar_refresh_days: 7
+
+features:
+  min_price: 5.0
+  min_adv_20d: 10000000.0
+  min_history_days: 252
+  zscore_clip: 3.0
+  filing_lag_days: 1
+  max_fundamental_staleness_days: 450
+  sector_neutral_fundamentals: true
+  composite_weights:
+    risk_adj_mom_12_1: 0.25
+    mom_12_1: 0.15
+    low_vol_126d: 0.15
+    op_profitability: 0.20
+    fcf_to_assets: 0.15
+    accruals_quality: 0.10
+
+signals:
+  stock_buy_top_n: 20
+  stock_sell_bottom_n: 20
+  max_stocks_per_sector: 4
+  require_uptrend_for_buy: true
+  require_downtrend_for_sell: false
+  etf_buy_top_fraction: 0.40
+  etf_require_excess_mom_over_rf: true
+
+backtest:
+  start_date: "2019-06-01"
+  rebalance_frequency: monthly
+  execution_lag_days: 1
+  cost_bps_per_side: 10.0
+  stock_top_n: 20
+  hysteresis_hold_rank: 40
+  max_stocks_per_sector: 4
+  park_unfilled_in_cash: true
+  etf_top_n: 3
+
+ml:
+  enabled: true
+  model_type: ridge
+  min_train_months: 36
+  max_train_months: null          # Expanding window (set e.g. 60 for 5-year rolling)
+  target_type: rank               # Cross-sectional forward 1M return rank in [-1, +1]
+  holdout_start_date: "2022-01-01"
+  feature_columns:
+    - z_risk_adj_mom_12_1
+    - z_mom_12_1
+    - z_mom_6_1
+    - z_rev_1m
+    - z_low_vol_126d
+    - z_dist_sma_200
+    - z_drawdown_252d
+    - z_op_profitability
+    - z_gross_profitability
+    - z_fcf_to_assets
+    - z_accruals_quality
+    - z_rev_growth_yoy
+    - z_delta_op_profitability

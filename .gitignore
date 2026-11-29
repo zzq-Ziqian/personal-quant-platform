@@ -1,0 +1,26 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local data lake & run outputs (keep directory structure, ignore generated data)
+data/raw/*
+data/curated/*
+data/features/*
+data/runs/*
+!data/raw/.gitkeep
+!data/curated/.gitkeep
+!data/features/.gitkeep
+!data/runs/.gitkeep
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+.env
