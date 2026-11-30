@@ -346,3 +346,48 @@ session's close. The joined financial statements and consensus samples are not
 used as announcement-time inputs. The report includes 1-, 5-, and 20-session
 net excess returns, same-date/sector insider controls, and Cboe regime slices.
 Existing production scores are unaffected by these research commands.
+
+### Decision dashboard and paper journal
+
+Run `uv run pq dashboard` and open `http://127.0.0.1:8765`. The board defaults
+to `universe.watchlist`, or NVDA, NIO, and MU when the watchlist is empty.
+Use `uv run pq dashboard AAPL MSFT` to open a different set of tickers.
+The app reads the local lakehouse and supports up to 250 distinct dashboard
+symbols.
+
+- **Decision board** — Search by ticker or company name, sort by the fewest
+  checks left, and use **Held only** to review configured positions.
+  Compare the quality-dip and structural-trend
+  playbooks for stocks. ETFs and unidentified instruments can be logged as
+  price observations. Symbols with missing closes stay visible with a
+  `WAIT` reason.
+  Each card shows its entry checks, holding horizon, invalidation level, and
+  source dates. `WAIT` includes a reason for each failed check. Record an
+  issuer-published earnings date and its link before enabling a paper entry.
+  This is manual verification. The dashboard gates earnings through the session
+  after planned entry.
+- **Refresh** — **Ingest latest data** downloads daily prices through the last
+  completed session for the active ranking universe, benchmarks, and tracked
+  tickers. It starts near each ticker’s last stored date with a two-week overlap.
+  New tickers need their first backfill. Detected changes to adjusted history
+  trigger a backfill for affected tickers. The job updates one canonical price
+  table and preserves it when bars are unchanged, then rebuilds features and
+  refreshes tactical dossiers. The button shows progress and any missing data.
+  Use `pq ingest` to initialize the universe and refresh membership, FRED, or
+  SEC fundamentals. **Reload data** rereads local files. The session clock
+  includes exchange holidays and shortened sessions.
+- **Paper journal** — Save the setup and its original evidence in
+  `data/runs/paper_journal.sqlite3`. A WAIT observation tracks the same ticker
+  baseline only. A ready idea uses a simulated scheduled closing price or lets
+  you record an observed paper fill and optional bid/ask during the intended
+  regular session. Outcomes use exact 1-, 5-, and 20-session adjusted closes,
+  the configured cost per side, and SPY/sector benchmarks. Missing marks are
+  reported. Filter by ticker and outcome horizon to review journal entries,
+  including their saved decisions and invalidation levels.
+  The outcome view reads the current curated history. Invalidation
+  levels are for review and the fixed-horizon results do not simulate stop
+  orders. Intraday logging schedules entry for the next session.
+- **Portfolio risk** — Enter weights for configured positions in the selected
+  sector, other exposure including fund holdings, the sector limit, and a gap-down
+  assumption. The proposed-ticker selector includes the entire dashboard list.
+  Weight inputs stay in the current browser.

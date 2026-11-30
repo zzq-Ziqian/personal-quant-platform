@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import local
 from typing import Any
 
 import duckdb
 import polars as pl
 
 from quant_platform.config import PathsConfig
+
+
+class LakehouseBusy(RuntimeError):
+    """Another process is writing research data for this lakehouse."""
 
 
 def file_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -45,6 +53,7 @@ class LakehouseStore:
 
     def __init__(self, paths: PathsConfig) -> None:
         self.paths = paths
+        self._update_state = local()
 
     @property
     def universe_path(self) -> Path:
@@ -90,6 +99,24 @@ class LakehouseStore:
             self.paths.runs_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def update_lock(self) -> Iterator[None]:
+        """Serialize dependent lakehouse writes, including nested CLI invocations."""
+        if getattr(self._update_state, "held", False):
+            yield
+            return
+        self.paths.curated_dir.mkdir(parents=True, exist_ok=True)
+        with (self.paths.curated_dir / ".update.lock").open("ab") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise LakehouseBusy("Another lakehouse update is already running. Try again when it finishes.") from exc
+            self._update_state.held = True
+            try:
+                yield
+            finally:
+                self._update_state.held = False
 
     @staticmethod
     def write_parquet_atomic(df: pl.DataFrame, target: Path) -> Path:

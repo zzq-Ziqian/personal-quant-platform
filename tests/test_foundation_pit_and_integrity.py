@@ -200,6 +200,67 @@ def test_partial_refresh_blocked_and_split_as_traded_reconstruction(tmp_path: Pa
         )
     assert pl.read_parquet(store.daily_prices_path).equals(merged)
 
+    class IncrementalProvider:
+        def __init__(self):
+            self.calls = []
+
+        def fetch_daily_prices(self, symbols, start_date, end_date=None, progress_cb=None):
+            self.calls.append((symbols, start_date, end_date))
+            rows = [
+                {**seed_rows[0], "symbol": symbol, "date": date(2025, 1, 7), "adj_close": 50.0}
+                for symbol in symbols
+            ]
+            if "AAA" in symbols:
+                rows.append({**seed_rows[0], "date": date(2025, 1, 6), "adj_close": 50.0})
+            return pl.DataFrame(rows, schema=PRICE_SCHEMA)
+
+    provider = IncrementalProvider()
+    end_session = date(2025, 1, 7)
+    incremental, _ = ingest_prices(
+        ["AAA", "NEW"], cfg, store, provider=provider, through_session=end_session, benchmark_symbols=["AAA"],
+    )
+    assert provider.calls == [
+        (["AAA"], "2024-12-23", "2025-01-08"),
+        (["NEW"], cfg.start_date, "2025-01-08"),
+    ]
+    assert incremental.height == merged.height + 2
+    identity = store.daily_prices_path.stat().st_ino
+    again, _ = ingest_prices(
+        ["AAA", "NEW"], cfg, store, provider=provider, through_session=end_session, benchmark_symbols=["AAA"],
+    )
+    assert store.daily_prices_path.stat().st_ino == identity
+    assert again.equals(incremental)
+
+    with pytest.raises(PartialRefreshError, match="only 1/2"):
+        ingest_prices(
+            ["AAA", "NEW"], cfg, store, provider=BrokenPartialProvider(), through_session=end_session,
+        )
+    assert store.daily_prices_path.stat().st_ino == identity
+
+    old_mark = {**seed_rows[0], "date": date(2024, 11, 28), "adj_close": 50.0}
+    store.write_parquet_atomic(
+        pl.concat([incremental, pl.DataFrame([old_mark], schema=PRICE_SCHEMA)]), store.daily_prices_path
+    )
+
+    class ChangedAdjustmentProvider:
+        def fetch_daily_prices(self, symbols, start_date, end_date=None, progress_cb=None):
+            days = [date(2025, 1, day) for day in (2, 3, 6, 7, 8, 9)]
+            if start_date == "2024-11-28":
+                days.append(old_mark["date"])
+            return pl.DataFrame(
+                [{**seed_rows[0], "date": day, "adj_close": 25.0} for day in days], schema=PRICE_SCHEMA
+            )
+
+    rechecked = []
+    restated, _ = ingest_prices(
+        ["AAA"], cfg, store, provider=ChangedAdjustmentProvider(),
+        through_session=date(2025, 1, 8), recheck_cb=rechecked.append,
+    )
+    series = restated.filter(pl.col("symbol") == "AAA")
+    assert rechecked == [1]
+    assert series["date"].max() == date(2025, 1, 8)
+    assert series["adj_close"].to_list() == [25.0] * 6
+
 
 def test_ml_candidates_separated_from_labels_and_no_oos_rule_fallback(
     synthetic_market: tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame],

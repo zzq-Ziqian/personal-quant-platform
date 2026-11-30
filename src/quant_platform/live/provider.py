@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -441,10 +442,11 @@ def _analyze_estimates_and_valuation(
     try:
         cal = ticker.calendar or {}
         earn_dates = cal.get("Earnings Date")
-        today = date.today()
+        today = datetime.now(ZoneInfo("America/New_York")).date()
         if isinstance(earn_dates, list) and earn_dates:
-            future = [d for d in earn_dates if isinstance(d, date) and d >= today]
-            chosen_d = min(future) if future else (earn_dates[0] if isinstance(earn_dates[0], date) else None)
+            days = [d.date() if isinstance(d, datetime) else d for d in earn_dates if isinstance(d, date)]
+            future = [day for day in days if day >= today]
+            chosen_d = min(future, default=None)
             if chosen_d is not None:
                 out["next_earnings_date"] = chosen_d
                 delta_d = (chosen_d - today).days

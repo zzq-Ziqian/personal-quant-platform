@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from functools import wraps
 from pathlib import Path
 
 import click
@@ -46,7 +47,19 @@ from quant_platform.signals.generator import (
     _resolve_prior_month_date,
     generate_signals,
 )
-from quant_platform.storage import LakehouseStore
+from quant_platform.storage import LakehouseBusy, LakehouseStore
+
+
+def lakehouse_writer(command):
+    @wraps(command)
+    def locked(ctx, *args, **kwargs):
+        try:
+            with ctx.obj["store"].update_lock():
+                return command(ctx, *args, **kwargs)
+        except LakehouseBusy as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    return locked
 
 
 @click.group()
@@ -78,6 +91,7 @@ def cli(ctx: click.Context, config_path: Path) -> None:
     help="Re-download raw membership seed if older than N days (0 forces fresh download).",
 )
 @click.pass_context
+@lakehouse_writer
 def ingest_membership_cmd(ctx: click.Context, refresh_days: int | None) -> None:
     """Ingest versioned point-in-time S&P 500 membership seed & dated ticker aliases."""
     cfg = ctx.obj["cfg"]
@@ -153,6 +167,7 @@ def signal_study_cmd(ctx, start, holdout_start):
     help="Re-download raw SEC JSON if older than N days (0 forces full refresh).",
 )
 @click.pass_context
+@lakehouse_writer
 def ingest_fundamentals_cmd(
     ctx: click.Context,
     start_date: str | None,
@@ -236,6 +251,7 @@ def ingest_fundamentals_cmd(
     help="Bypass coverage guard when provider returns partial symbols (e.g. historical delistings).",
 )
 @click.pass_context
+@lakehouse_writer
 def ingest(
     ctx: click.Context,
     start_date: str | None,
@@ -347,6 +363,7 @@ def ingest(
 
 @cli.command("build-features")
 @click.pass_context
+@lakehouse_writer
 def build_features_cmd(ctx: click.Context) -> None:
     """Compute point-in-time momentum, volatility, trend, SEC quality, and cross-sectional ranks."""
     cfg = ctx.obj["cfg"]
@@ -863,6 +880,35 @@ def analyze(
     if print_report:
         click.echo(render_ticker_analysis_markdown(res, cash_etf=cfg.universe.cash_etf))
     click.echo(f"Saved ticker dossier -> {run_dir}")
+
+
+@cli.command()
+@click.argument("tickers", nargs=-1)
+@click.option("--port", type=click.IntRange(1024, 65535), default=8765, show_default=True)
+@click.pass_context
+def dashboard(ctx: click.Context, tickers: tuple[str, ...], port: int) -> None:
+    """Open the decision dashboard for the configured watchlist or supplied TICKERS."""
+    from quant_platform.dashboard.core import DEFAULT_SYMBOLS, MAX_SYMBOLS, SYMBOL_RE, Dashboard
+    from quant_platform.dashboard.server import dashboard_server
+    from quant_platform.ingest.universe import normalize_yahoo_symbol
+
+    cfg = ctx.obj["cfg"]
+    requested = tickers or cfg.universe.watchlist or DEFAULT_SYMBOLS
+    if any(not SYMBOL_RE.fullmatch(ticker.strip().upper()) for ticker in requested):
+        raise click.ClickException("Provide valid ticker symbols.")
+    symbols = tuple(dict.fromkeys(normalize_yahoo_symbol(ticker) for ticker in requested))
+    if len(symbols) > MAX_SYMBOLS:
+        raise click.ClickException(f"Provide up to {MAX_SYMBOLS} distinct symbols.")
+    try:
+        server = dashboard_server(Dashboard(cfg, ctx.obj["store"], symbols), port)
+    except OSError as exc:
+        raise click.ClickException(f"Could not start the dashboard on port {port}. {exc}") from exc
+    with server:
+        click.echo(f"Paper research dashboard → http://127.0.0.1:{port}")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 @cli.command()

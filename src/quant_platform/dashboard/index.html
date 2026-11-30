@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Quant Desk · Decision Dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/dashboard.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="mark" aria-hidden="true">◈</span><div><strong>Quant Desk</strong><span>Personal research</span></div></div>
+    <nav aria-label="Workspace">
+      <button id="nav-signals" data-page="signals" class="nav-button active"><span aria-hidden="true">▤</span> Decision board</button>
+      <button id="nav-journal" data-page="journal" class="nav-button"><span aria-hidden="true">▧</span> Paper journal</button>
+      <button id="nav-risk" data-page="risk" class="nav-button"><span aria-hidden="true">◉</span> Portfolio risk</button>
+    </nav>
+    <div class="rail-footer"><span class="rail-dot"></span><div>Local workspace<small>Paper research</small></div></div>
+  </aside>
+
+  <main>
+    <header class="top">
+      <div><div class="context">RESEARCH WORKSPACE</div><h1 id="page-title">Decision board</h1></div>
+      <div class="top-actions">
+        <span id="session-label" class="session-pill">Loading session…</span>
+        <button id="reload" type="button" class="button secondary">Reload data</button>
+        <button id="ingest" type="button" class="button primary">Ingest latest data</button>
+      </div>
+    </header>
+    <p id="global-status" role="status" aria-live="polite" class="status-line"></p>
+    <p id="ingest-status" role="status" class="status-line" hidden></p>
+    <section id="signals" aria-labelledby="page-title">
+      <div class="section-heading"><h2>Watchlist</h2></div>
+      <div class="watchlist-controls">
+        <label>Ticker or company<input id="ticker-search" type="search" placeholder="Search watchlist" autocomplete="off"></label>
+        <label>Sort by<select id="ticker-sort"><option value="watchlist">Watchlist order</option><option value="checks">Fewest checks left</option></select></label>
+        <label class="checkbox"><input id="held-only" type="checkbox"> Held only</label>
+        <span id="watchlist-count" class="filter-count" role="status"></span>
+      </div>
+      <div id="tickers" class="tickers" role="group" aria-label="Tickers"></div>
+      <div id="signal-detail">
+      <div class="workspace">
+        <article class="panel chart-panel" aria-labelledby="chart-title">
+          <header class="panel-top">
+            <div><div id="security-name" class="meta"></div><h2 id="chart-title">Closing price</h2></div>
+            <div class="segments" aria-label="Chart window">
+              <button type="button" data-window="20">20D</button><button type="button" data-window="60" class="selected">60D</button>
+            </div>
+          </header>
+          <div id="quote" class="quote"></div>
+          <div class="graph"><canvas id="chart" role="img" aria-label="Adjusted closing price history"></canvas></div>
+          <div class="chart-caption"><span>Adjusted closes</span><span id="chart-range"></span></div>
+          <dl id="metrics" class="metrics"></dl>
+        </article>
+        <article class="panel decision-panel">
+          <header class="panel-top"><div><div class="meta">ENTRY CHECKLIST</div><h2>Decision card</h2></div><span id="decision-status" class="pill wait">WAIT</span></header>
+          <div class="segments playbooks" aria-label="Playbook">
+            <button type="button" data-playbook="dip" class="selected">Quality dip</button>
+            <button type="button" data-playbook="trend">Structural trend</button>
+            <button type="button" data-playbook="observe" hidden>Observation</button>
+          </div>
+          <p id="scanner-verdict" class="scanner-verdict"></p>
+          <div id="conditions"></div>
+          <div class="decision-actions">
+            <button id="verify-earnings" type="button" class="button primary" hidden>Verify earnings date</button>
+            <button id="open-log" type="button" class="button primary">Log paper idea</button>
+          </div>
+        </article>
+      </div>
+      <article class="panel source-panel">
+        <header class="panel-top"><h2>Data checks</h2><button id="open-earnings" type="button" class="button secondary">Record earnings source</button></header>
+        <dl id="sources" class="metrics sources"></dl>
+      </article>
+      </div>
+    </section>
+    <section id="journal" hidden aria-labelledby="page-title">
+      <div class="section-heading"><h2>Forward observations</h2></div>
+      <div class="journal-controls">
+        <label>Ticker<select id="journal-symbol"><option value="">All tickers</option></select></label>
+        <label>Outcome<select id="horizon"><option value="1">1 session</option><option value="5" selected>5 sessions</option><option value="20">20 sessions</option></select></label>
+      </div>
+      <article class="panel journal-panel" id="journal-content"></article>
+    </section>
+    <section id="risk" hidden aria-labelledby="page-title">
+      <div class="section-heading"><div><h2>Concentration check</h2><p>Enter actual portfolio weights. Inputs stay in this browser.</p></div></div>
+      <div class="workspace risk-workspace">
+        <article class="panel"><h2>Current holdings</h2><div id="holdings"></div><p id="holdings-total" class="status-line" aria-live="polite"></p></article>
+        <article class="panel"><h2>Proposed change</h2>
+          <div class="risk-form">
+            <label>Ticker<select id="risk-symbol"></select></label>
+            <div id="risk-inputs">
+              <label>Proposed addition (%)<input id="risk-add" type="number" min="0" max="100" step="0.1" placeholder="0"></label>
+              <label>Other exposure to this sector (%)<input id="risk-other" type="number" min="0" max="100" step="0.1" placeholder="Include fund exposure"></label>
+              <label>Sector weight limit (%)<input id="risk-limit" type="number" min="0" max="100" step="0.1" value="20"></label>
+              <label>Sector gap-down scenario (%)<input id="risk-gap" type="number" min="0" max="100" step="1" value="15"></label>
+            </div>
+          </div>
+          <div id="risk-results" aria-live="polite"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="action-dialog" aria-labelledby="dialog-title">
+    <form id="action-form">
+      <header class="panel-top"><div><h2 id="dialog-title"></h2></div><button type="button" class="close" aria-label="Close dialog">×</button></header>
+      <p id="dialog-detail"></p>
+      <div id="dialog-fields"></div>
+      <p id="dialog-error" role="alert"></p>
+      <footer><button type="button" class="button secondary cancel">Cancel</button><button id="save-action" type="submit" class="button primary">Save</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

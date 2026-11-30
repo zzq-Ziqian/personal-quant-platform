@@ -381,19 +381,66 @@ def ingest_prices(
     required_symbols: list[str] | None = None,
     benchmark_symbols: list[str] | None = None,
     sec_id_map: dict[str, str] | None = None,
+    through_session: date | None = None,
+    recheck_cb: Callable[[int], None] | None = None,
 ) -> tuple[pl.DataFrame, PriceIngestSummary]:
-    """Fetch daily OHLCV + corporate actions with coverage guard and safe merge into Parquet."""
+    """Fetch and safely merge prices. A completed session selects incremental refresh mode."""
     unique_req = sorted(set(symbols))
+    if through_session is not None and (start_date or end_date or replace_existing):
+        raise ValueError("An incremental refresh uses the configured start and preserves existing history.")
     active_provider = provider or YFinanceProvider(
         batch_size=cfg.batch_size,
         max_retries=cfg.max_retries,
     )
-    fetched = active_provider.fetch_daily_prices(
-        symbols=unique_req,
-        start_date=start_date or cfg.start_date,
-        end_date=end_date,
-        progress_cb=progress_cb,
-    )
+    existing = None
+    if not replace_existing and store.daily_prices_path.exists():
+        existing = _upgrade_legacy_price_schema(pl.read_parquet(store.daily_prices_path))
+    if through_session is None:
+        fetched = active_provider.fetch_daily_prices(
+            symbols=unique_req,
+            start_date=start_date or cfg.start_date,
+            end_date=end_date,
+            progress_cb=progress_cb,
+        )
+    else:
+        # Batch symbols by how far behind they are. New symbols need their first backfill.
+        history_start = date.fromisoformat(cfg.start_date)
+        start_by_symbol = {}
+        if existing is not None:
+            latest = (
+                existing.filter((pl.col("date") <= through_session) & pl.col("symbol").is_in(unique_req))
+                .group_by("symbol")
+                .agg(pl.col("date").max())
+            )
+            start_by_symbol = {
+                symbol: max(history_start, latest_session - timedelta(days=14))
+                for symbol, latest_session in latest.iter_rows()
+            }
+        groups: dict[date, list[str]] = {}
+        for symbol in unique_req:
+            groups.setdefault(start_by_symbol.get(symbol, history_start), []).append(symbol)
+        frames = []
+        done = 0
+        until = (through_session + timedelta(days=1)).isoformat()
+
+        def report_group_progress(completed: int, _: int) -> None:
+            if progress_cb:
+                progress_cb(done + completed, len(unique_req))
+
+        for start, group in sorted(groups.items(), reverse=True):
+            if start <= through_session:
+                frame = active_provider.fetch_daily_prices(
+                    group, start.isoformat(), end_date=until,
+                    progress_cb=report_group_progress if progress_cb else None,
+                )
+                if not frame.is_empty():
+                    frames.append(
+                        frame.filter(pl.col("symbol").is_in(group) & pl.col("date").is_between(start, through_session))
+                    )
+            done += len(group)
+            if progress_cb:
+                progress_cb(done, len(unique_req))
+        fetched = pl.concat(frames) if frames else pl.DataFrame(schema=PRICE_SCHEMA)
     if not fetched.is_empty():
         fetched = fetched.filter(pl.col("symbol").is_in(unique_req))
     if fetched.is_empty():
@@ -403,30 +450,50 @@ def ingest_prices(
     fetched_syms = set(fetched["symbol"].unique().to_list())
     missing_syms = sorted(set(unique_req) - fetched_syms)
     required = set(unique_req if required_symbols is None else required_symbols)
-    required_fetched = required & fetched_syms
-    coverage_ratio = len(required_fetched) / max(len(required), 1)
-
-    missing_benchmarks = set(benchmark_symbols or []) - fetched_syms
+    provider_coverage = required & fetched_syms
+    available = provider_coverage
     minimum_coverage = 1.0 if replace_existing else cfg.min_symbol_coverage_ratio
+
+    if through_session is None:
+        missing_benchmarks = set(benchmark_symbols or []) - fetched_syms
+    else:
+        if not allow_partial and required and len(provider_coverage) / len(required) < minimum_coverage:
+            raise PartialRefreshError(
+                f"Provider returned bars for only {len(provider_coverage)}/{len(required)} required symbols. "
+                f"Existing prices were left untouched. Sample missing: {sorted(required - fetched_syms)[:15]}"
+            )
+        candidates = fetched if existing is None else pl.concat([existing, fetched])
+        recent = (
+            candidates.filter(pl.col("date") == through_session)
+            .unique(subset=["symbol"], keep="last")
+            .filter(pl.col("volume") > 0)
+        )
+        recent_symbols = set(recent["symbol"])
+        missing_benchmarks = set(benchmark_symbols or []) - (recent_symbols & fetched_syms)
+        available = required & recent_symbols
+    coverage_ratio = len(available) / max(len(required), 1)
     if not allow_partial and (missing_benchmarks or (required and coverage_ratio < minimum_coverage)):
+        when = f" for {through_session}" if through_session is not None else ""
         raise PartialRefreshError(
-            f"Partial provider refresh blocked: fetched {len(required_fetched)}/{len(required)} "
-            f"required symbols ({coverage_ratio * 100:.1f}%, minimum {minimum_coverage * 100:.0f}%). "
+            f"Partial provider refresh blocked: {len(available)}/{len(required)} required symbols{when} "
+            f"({coverage_ratio * 100:.1f}%, minimum {minimum_coverage * 100:.0f}%). "
             f"Missing benchmarks: {sorted(missing_benchmarks)}. "
             f"Existing {store.daily_prices_path} was left untouched. "
-            f"Sample missing: {sorted(required - fetched_syms)[:15]}"
+            f"Sample missing: {sorted(required - available)[:15]}"
         )
 
     preserved_syms = 0
-    if not replace_existing and store.daily_prices_path.exists():
-        existing = _attach_security_ids(
-            _upgrade_legacy_price_schema(pl.read_parquet(store.daily_prices_path)),
-            sec_id_map,
-        )
+    if existing is not None:
+        previous = existing
+        existing = _attach_security_ids(existing, sec_id_map)
         unsafe = _symbols_with_unsafe_price_splices(existing, fetched)
         if unsafe:
+            if recheck_cb:
+                recheck_cb(len(unsafe))
             # Fetch one internally consistent series for the affected symbols before publishing.
             prior_and_new = pl.concat([existing, fetched]).filter(pl.col("symbol").is_in(sorted(unsafe)))
+            if through_session is not None:
+                prior_and_new = prior_and_new.filter(pl.col("date") <= through_session)
             refresh_start = prior_and_new["date"].min().isoformat()
             refresh_end = (prior_and_new["date"].max() + timedelta(days=1)).isoformat()
             refreshed = active_provider.fetch_daily_prices(
@@ -434,6 +501,8 @@ def ingest_prices(
                 start_date=refresh_start,
                 end_date=refresh_end,
             )
+            if through_session is not None and not refreshed.is_empty():
+                refreshed = refreshed.filter(pl.col("date") <= through_session)
             key = ["symbol", "date"]
             if refreshed.is_empty() or not prior_and_new.join(
                 refreshed.select(key), on=key, how="anti"
@@ -456,7 +525,15 @@ def ingest_prices(
     else:
         merged = fetched.unique(subset=["symbol", "date"], keep="last").sort(["symbol", "date"])
 
-    store.write_parquet_atomic(merged, store.daily_prices_path)
+    if existing is not None and through_session is not None:
+        # A repeat pull for the same session should retain the original artifact and provenance.
+        columns = [name for name in PRICE_SCHEMA if name != "ingested_at"]
+        if merged.select(columns).equals(previous.select(columns).sort(["symbol", "date"])):
+            merged = previous
+        else:
+            store.write_parquet_atomic(merged, store.daily_prices_path)
+    else:
+        store.write_parquet_atomic(merged, store.daily_prices_path)
 
     retried_rec = getattr(active_provider, "last_retried_recovered", 0)
     summary = PriceIngestSummary(
